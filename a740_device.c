@@ -63,6 +63,11 @@ static void a740_flush_context_impl(A740D11Device *device) {
     } else {
         ID3D11DeviceContext1_Flush(device->base.pCtx1);
     }
+    if (device->base.pDev1 && FAILED(ID3D11Device1_GetDeviceRemovedReason(device->base.pDev1))) {
+        device->base.presentFenceDisabled = TRUE;
+        tritonSetError(&device->base, (HRESULT)0x88760870L /* D3DDDIERR_DEVICEREMOVED */);
+        return;
+    }
     tritonPerformAmortizedProcessing(&device->base);
 }
 
