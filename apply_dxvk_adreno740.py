@@ -1659,6 +1659,36 @@ def main() -> None:
         "d3d11_device.cpp: wire D3D11DXGIDevice::Trim() to DxvkDevice::trimMemory()",
     )
 
+    # 11. Default dxvk.enableGraphicsPipelineLibrary off on Mesa Turnip while
+    #     preserving explicit DXVK_CONFIG="dxvk.enableGraphicsPipelineLibrary=True"
+    #     override. Fast-linked GPL pipelines on Adreno 740 / Turnip 27.0 trigger
+    #     deterministic 3D RBBM_HANG_DETECT hangs (HLSQ/VPC/LRZ/RB/RAS/TSE busy,
+    #     SP_BUSY=0) in Unity D3D11 workloads; disabling GPL restores full stability
+    #     with UBWC, MSAA, LRZ, HW binning, and shader caches enabled.
+    replace_once(
+        root / "src/dxvk/dxvk_device.cpp",
+        "  bool DxvkDevice::canUseGraphicsPipelineLibrary() const {\n"
+        "    // Without graphicsPipelineLibraryIndependentInterpolationDecoration, we\n"
+        "    // cannot use this effectively in many games since no client API provides\n"
+        "    // interpoation qualifiers in vertex shaders.\n"
+        "    return m_features.extGraphicsPipelineLibrary.graphicsPipelineLibrary\n"
+        "        && m_properties.extGraphicsPipelineLibrary.graphicsPipelineLibraryIndependentInterpolationDecoration\n"
+        "        && m_options.enableGraphicsPipelineLibrary != Tristate::False;\n"
+        "  }\n",
+        "  bool DxvkDevice::canUseGraphicsPipelineLibrary() const {\n"
+        "    // Without graphicsPipelineLibraryIndependentInterpolationDecoration, we\n"
+        "    // cannot use this effectively in many games since no client API provides\n"
+        "    // interpoation qualifiers in vertex shaders.\n"
+        "    bool enableGpl = !m_adapter->matchesDriver(VK_DRIVER_ID_MESA_TURNIP);\n"
+        "    applyTristate(enableGpl, m_options.enableGraphicsPipelineLibrary);\n"
+        "\n"
+        "    return m_features.extGraphicsPipelineLibrary.graphicsPipelineLibrary\n"
+        "        && m_properties.extGraphicsPipelineLibrary.graphicsPipelineLibraryIndependentInterpolationDecoration\n"
+        "        && enableGpl;\n"
+        "  }\n",
+        "dxvk_device.cpp: default enableGraphicsPipelineLibrary off on Turnip while allowing DXVK_CONFIG override",
+    )
+
     print("DXVK Adreno 740 UMD patches applied cleanly.")
 
 
