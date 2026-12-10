@@ -72,12 +72,17 @@ typedef struct TRITON_DEVICE {
     ID3D11DeviceContext3           *pCtx3;
     D3D_FEATURE_LEVEL               FeatureLevel;
 
-    /* Currently-bound VS and element layout. Used to lazily create the
-     * ID3D11InputLayout the first time both are known. Weak refs: the
-     * owning TRITON_SHADER / TRITON_ELEMENTLAYOUT may be destroyed while
-     * still referenced here; we clear from those destroy paths. */
+    /* Currently-bound VS, DS, GS, and element layout. Used to lazily create
+     * the ID3D11InputLayout (from VS) and pass-through stream-output GS
+     * (SO-alias shader created with NULL pShaderCode, resolved against active
+     * DS or VS at draw time). Weak refs: the owning TRITON_SHADER /
+     * TRITON_ELEMENTLAYOUT may be destroyed while still referenced here; we
+     * clear from those destroy paths. */
     struct TRITON_SHADER           *pCurrentVS;
+    struct TRITON_SHADER           *pCurrentDS;
+    struct TRITON_SHADER           *pCurrentGS;
     struct TRITON_ELEMENTLAYOUT    *pCurrentLayout;
+    BOOL                            soAliasDirty;
 
     /* The reconciled VS currently bound on the context, or NULL when the app's
      * own VS is bound.  A reconciled VS belongs to one layout; if a resolve
@@ -392,11 +397,33 @@ typedef struct TRITON_QUERY {
     ID3D11Query       *pQuery;
 } TRITON_QUERY, *PTRITON_QUERY;
 
+#define TRITON_SO_ALIAS_CACHE_SIZE 8u
+
+typedef struct TRITON_SO_ALIAS_CACHE_ENTRY {
+    ID3D11GeometryShader   *pGS;
+    UINT64                  srcCookie;
+} TRITON_SO_ALIAS_CACHE_ENTRY;
+
+/* Deferred state for a stream-output alias shader (pShaderCode == NULL in
+ * CreateGeometryShaderWithStreamOutput). D3D11 API requires non-NULL VS/DS
+ * bytecode to create a pass-through SO geometry shader, so we retain the DDI
+ * declaration and lazily resolve+cache per active DS/VS cookie at draw time. */
+typedef struct TRITON_SO_ALIAS {
+    D3D11DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY *pDecls;
+    UINT                                         numEntries;
+    UINT                                         strides[D3D11_SO_BUFFER_SLOT_COUNT];
+    UINT                                         numStrides;
+    UINT                                         rasterizedStream;
+    UINT                                         cacheCount;
+    TRITON_SO_ALIAS_CACHE_ENTRY                  cache[TRITON_SO_ALIAS_CACHE_SIZE];
+} TRITON_SO_ALIAS, *PTRITON_SO_ALIAS;
+
 typedef struct TRITON_SHADER {
     TRITON_SHADER_KIND     kind;
     void                  *pBytecode;   /* heap copy; freed on destroy */
     SIZE_T                 cbBytecode;
-    UINT64                 cookie;       /* unique instance id; input-layout cache key */
+    UINT64                 cookie;       /* unique instance id; input-layout / SO-alias cache key */
+    PTRITON_SO_ALIAS       pSoAlias;     /* non-NULL for pShaderCode==NULL SO-alias GS */
     union {
         ID3D11DeviceChild       *pDeviceChild;
         ID3D11VertexShader      *pVS;
@@ -407,6 +434,8 @@ typedef struct TRITON_SHADER {
         ID3D11ComputeShader     *pCS;
     } u;
 } TRITON_SHADER, *PTRITON_SHADER;
+
+void tritonResolveSoAliasGS(PTRITON_DEVICE pD);
 
 /* View-list plumbing + rotation support (tritonView.c). */
 void tritonResourceLinkView(PTRITON_DEVICE pD, PTRITON_RESOURCE r,

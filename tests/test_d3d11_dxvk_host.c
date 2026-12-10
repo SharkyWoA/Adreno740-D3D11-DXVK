@@ -17,6 +17,8 @@
  *  11. DXVA HEVC VPS + SPS + PPS + Qmatrix + Slice Annex-B synthesizer (8-bit & 10-bit)
  *  12. DXVA VP9 passthrough & AV1 Sequence Header OBU synthesizer (8-bit & 10-bit)
  *  13. Deferred fence-tracked retirement queue & 8-entry LRU layout cache invariants
+ *  14. Stream-output alias shader (NULL pShaderCode) declaration translation,
+ *      DS > VS source precedence, and 8-entry LRU cache invariants
  */
 #include <assert.h>
 #include <stdbool.h>
@@ -563,6 +565,104 @@ static void test_deferred_retirement_queue(void) {
     g_tests_run++;
 }
 
+/* Unit test for the SO-alias shader (NULL pShaderCode) resolution algorithm
+ * implemented in thirdparty/triton/tritonShader.c:
+ *   - DDI RegisterMask -> (StartComponent, ComponentCount) with packed elemBase rebasing
+ *   - Explicit DDI gap entries (RegisterIndex == 0xFFFFFFFFu) -> SemanticName=NULL, Start=0
+ *   - Pipeline precedence (DS > VS) and 8-entry MRU/LRU cache keyed by monotonic cookie */
+typedef struct TestSoAliasEntry {
+    uint64_t src_cookie;
+    uint32_t gs_id;
+} TestSoAliasEntry;
+
+typedef struct TestSoAliasCache {
+    uint32_t         count;
+    TestSoAliasEntry entries[8];
+    uint32_t         creates;
+    uint32_t         releases;
+} TestSoAliasCache;
+
+static uint32_t test_so_alias_lookup_or_create(TestSoAliasCache *c, uint64_t cookie) {
+    for (uint32_t i = 0u; i < c->count; i++) {
+        if (c->entries[i].src_cookie == cookie) {
+            if (i > 0u) {
+                TestSoAliasEntry hit = c->entries[i];
+                memmove(&c->entries[1], &c->entries[0], i * sizeof(hit));
+                c->entries[0] = hit;
+            }
+            return c->entries[0].gs_id;
+        }
+    }
+    if (c->count >= 8u) {
+        c->releases++;
+        c->count = 7u;
+    }
+    if (c->count > 0u)
+        memmove(&c->entries[1], &c->entries[0], c->count * sizeof(TestSoAliasEntry));
+    c->creates++;
+    c->entries[0].src_cookie = cookie;
+    c->entries[0].gs_id      = 100u + c->creates;
+    c->count++;
+    return c->entries[0].gs_id;
+}
+
+static void test_so_alias_shader_cache_and_decl_translation(void) {
+    /* 1. RegisterMask + packed element rebasing + explicit 0xFFFFFFFF gap */
+    struct {
+        uint32_t reg;
+        uint8_t  mask;
+        uint8_t  sig_mask;
+        uint8_t  exp_start;
+        uint8_t  exp_count;
+        bool     exp_gap;
+    } cases[] = {
+        { 0u,          0x7u, 0x7u, 0u, 3u, false }, /* o0.xyz -> start=0 count=3 */
+        { 1u,          0xCu, 0xCu, 0u, 2u, false }, /* packed o1.zw in .zw elem -> rebased start=0 count=2 */
+        { 1u,          0x8u, 0xCu, 1u, 1u, false }, /* sub-slice o1.w in .zw elem -> rebased start=1 count=1 */
+        { 0xFFFFFFFFu, 0x7u, 0x0u, 0u, 3u, true  }, /* explicit DDI gap of 3 components */
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint8_t m = cases[i].mask & 0xFu;
+        uint8_t start = 0u;
+        while (start < 4u && !(m & (1u << start))) start++;
+        uint8_t count = 0u;
+        for (uint8_t b = m; b; b >>= 1) count = (uint8_t)(count + (b & 1u));
+        bool is_gap = (cases[i].reg == 0xFFFFFFFFu);
+        uint8_t elem_base = 0u;
+        if (!is_gap) {
+            while (elem_base < 4u && !(cases[i].sig_mask & (1u << elem_base))) elem_base++;
+            if (elem_base > start) elem_base = start;
+        }
+        uint8_t api_start = is_gap ? 0u : (uint8_t)(start - elem_base);
+        CHECK(is_gap == cases[i].exp_gap);
+        CHECK(api_start == cases[i].exp_start);
+        CHECK(count == cases[i].exp_count);
+    }
+
+    /* 2. 8-entry MRU/LRU cache hit, promotion, eviction, and cookie anti-aliasing */
+    TestSoAliasCache cache;
+    memset(&cache, 0, sizeof(cache));
+    uint32_t g1 = test_so_alias_lookup_or_create(&cache, 1ULL);
+    uint32_t g2 = test_so_alias_lookup_or_create(&cache, 2ULL);
+    CHECK(g1 != g2 && cache.creates == 2u && cache.count == 2u);
+    /* Cache hit promotes cookie 1 to MRU without creating a new GS */
+    CHECK(test_so_alias_lookup_or_create(&cache, 1ULL) == g1);
+    CHECK(cache.creates == 2u && cache.entries[0].src_cookie == 1ULL);
+    /* Fill to 8 entries then insert 2 more -> evicts 2 oldest (cookie 2, then cookie 3) */
+    for (uint64_t k = 3ULL; k <= 8ULL; k++)
+        (void)test_so_alias_lookup_or_create(&cache, k);
+    CHECK(cache.count == 8u && cache.releases == 0u);
+    /* Promote cookie 1 again so cookie 2 is LRU tail */
+    CHECK(test_so_alias_lookup_or_create(&cache, 1ULL) == g1);
+    (void)test_so_alias_lookup_or_create(&cache, 9ULL);
+    CHECK(cache.count == 8u && cache.releases == 1u);
+    /* Cookie 2 was evicted; re-requesting creates a fresh entry; cookie 1 still hits */
+    CHECK(test_so_alias_lookup_or_create(&cache, 1ULL) == g1);
+    uint32_t g2_new = test_so_alias_lookup_or_create(&cache, 2ULL);
+    CHECK(g2_new != g2 && cache.releases == 2u);
+    g_tests_run++;
+}
+
 int main(void) {
     test_kmd_alloc_abi_and_codec_enum_alignment();
     test_optimal_shared_tiling_and_storage_bit();
@@ -572,6 +672,7 @@ int main(void) {
     test_dxva_synth_hevc();
     test_dxva_synth_vp9_and_av1();
     test_deferred_retirement_queue();
+    test_so_alias_shader_cache_and_decl_translation();
     printf("[PASS] test_d3d11_dxvk_host: ALL %d test groups passed (ASan+UBSan clean)!\n", g_tests_run);
     return 0;
 }

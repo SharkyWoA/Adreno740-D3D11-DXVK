@@ -861,7 +861,10 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
     p->pCtx3          = NULL;
     p->FeatureLevel   = D3D_FEATURE_LEVEL_11_0;
     p->pCurrentVS     = NULL;
+    p->pCurrentDS     = NULL;
+    p->pCurrentGS     = NULL;
     p->pCurrentLayout = NULL;
+    p->soAliasDirty   = FALSE;
     p->nextShaderCookie = 0;
     p->hRTCoreLayer   = pArgs->hRTCoreLayer;
     /* The CREATEDEVICE callbacks are a union: every member aliases the
