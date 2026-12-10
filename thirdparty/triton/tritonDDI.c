@@ -1265,7 +1265,11 @@ HRESULT APIENTRY OpenAdapter10_2(D3D10DDIARG_OPENADAPTER *pOpenData)
 
 void tritonSetError_impl(PTRITON_DEVICE pD, HRESULT hr, const char *function)
 {
-    TR_LOG("%s: %s: 0x%08x", __FUNCTION__, function, hr);
+    /* DXGI_DDI_ERR_WASSTILLDRAWING is a normal high-frequency non-blocking status
+     * from tritonQueryGetData (S_FALSE) and Map(DO_NOT_WAIT); formatting TR_LOG on
+     * every poll burns a full CPU core in tight D3D11 query spin loops. */
+    if (hr != DXGI_DDI_ERR_WASSTILLDRAWING)
+        TR_LOG_LIMITED("%s: %s: 0x%08x", __FUNCTION__, function, hr);
     if (pD && pD->pUMCallbacks && pD->pUMCallbacks->pfnSetErrorCb)
         pD->pUMCallbacks->pfnSetErrorCb(pD->hRTCoreLayer, hr);
 }

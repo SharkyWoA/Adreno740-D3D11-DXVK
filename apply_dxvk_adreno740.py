@@ -1689,6 +1689,75 @@ def main() -> None:
         "dxvk_device.cpp: default enableGraphicsPipelineLibrary off on Turnip while allowing DXVK_CONFIG override",
     )
 
+    # 12. Guard against OOM NULL storage in DxvkImage / DxvkBuffer constructors:
+    #     DxvkMemoryAllocator::createImageResource() and createBufferResource() return
+    #     nullptr on VK_ERROR_OUT_OF_DEVICE_MEMORY (e.g. when hitting the KMD BO cap on
+    #     8 GiB UMA devices). Passing nullptr straight into assignStorage() causes an
+    #     immediate NULL dereference (0xC0000005) in both applications and Explorer.EXE
+    #     instead of throwing DxvkError for D3D11Device::CreateTexture*/CreateBuffer
+    #     to catch and return an error HRESULT cleanly.
+    replace_once(
+        root / "src/dxvk/dxvk_image.cpp",
+        "    m_globalLayout = (m_info.sharing.mode != DxvkSharedHandleMode::Import)\n"
+        "      ? m_info.initialLayout : m_info.layout;\n"
+        "\n"
+        "    assignStorage(allocateStorage());\n"
+        "  }\n",
+        "    m_globalLayout = (m_info.sharing.mode != DxvkSharedHandleMode::Import)\n"
+        "      ? m_info.initialLayout : m_info.layout;\n"
+        "\n"
+        "    auto storage = allocateStorage();\n"
+        "    if (!storage)\n"
+        "      throw DxvkError(\"DxvkImage: Failed to allocate image storage\");\n"
+        "\n"
+        "    assignStorage(std::move(storage));\n"
+        "  }\n",
+        "dxvk_image.cpp: throw DxvkError on OOM NULL storage in DxvkImage ctor",
+    )
+
+    replace_once(
+        root / "src/dxvk/dxvk_image.cpp",
+        "    VkImageCreateInfo imageInfo = getImageCreateInfo(DxvkImageUsageInfo());\n"
+        "    assignStorage(m_allocator->importImageResource(imageInfo, allocationInfo, imageHandle));\n"
+        "  }\n",
+        "    VkImageCreateInfo imageInfo = getImageCreateInfo(DxvkImageUsageInfo());\n"
+        "    auto storage = m_allocator->importImageResource(imageInfo, allocationInfo, imageHandle);\n"
+        "    if (!storage)\n"
+        "      throw DxvkError(\"DxvkImage: Failed to import image storage\");\n"
+        "\n"
+        "    assignStorage(std::move(storage));\n"
+        "  }\n",
+        "dxvk_image.cpp: throw DxvkError on NULL imported storage in DxvkImage ctor",
+    )
+
+    replace_once(
+        root / "src/dxvk/dxvk_buffer.cpp",
+        "    // Create and assign actual buffer resource\n"
+        "    assignStorage(allocateStorage());\n"
+        "  }\n",
+        "    // Create and assign actual buffer resource\n"
+        "    auto storage = allocateStorage();\n"
+        "    if (!storage)\n"
+        "      throw DxvkError(\"DxvkBuffer: Failed to allocate buffer storage\");\n"
+        "\n"
+        "    assignStorage(std::move(storage));\n"
+        "  }\n",
+        "dxvk_buffer.cpp: throw DxvkError on OOM NULL storage in DxvkBuffer ctor",
+    )
+
+    replace_once(
+        root / "src/dxvk/dxvk_buffer.cpp",
+        "    assignStorage(allocator.importBufferResource(info, allocationInfo, importInfo));\n"
+        "  }\n",
+        "    auto storage = allocator.importBufferResource(info, allocationInfo, importInfo);\n"
+        "    if (!storage)\n"
+        "      throw DxvkError(\"DxvkBuffer: Failed to import buffer storage\");\n"
+        "\n"
+        "    assignStorage(std::move(storage));\n"
+        "  }\n",
+        "dxvk_buffer.cpp: throw DxvkError on NULL imported storage in DxvkBuffer ctor",
+    )
+
     print("DXVK Adreno 740 UMD patches applied cleanly.")
 
 
