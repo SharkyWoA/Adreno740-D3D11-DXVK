@@ -663,6 +663,41 @@ static void test_so_alias_shader_cache_and_decl_translation(void) {
     g_tests_run++;
 }
 
+static uint64_t test_uma_pressure_threshold(uint64_t heap_size) {
+    uint64_t t = heap_size / 3ULL;
+    const uint64_t lo = 512ULL << 20;
+    const uint64_t hi = 1536ULL << 20;
+    if (t < lo) return lo;
+    if (t > hi) return hi;
+    return t;
+}
+
+static uint64_t test_uma_effective_unused_limit(
+    uint64_t max_chunk, uint64_t heap_size, uint64_t heap_budget, uint64_t heap_allocated) {
+    if (heap_budget == 0ULL) return max_chunk;
+    uint64_t headroom = heap_budget > heap_allocated ? (heap_budget - heap_allocated) : 0ULL;
+    return (headroom < test_uma_pressure_threshold(heap_size)) ? 0ULL : max_chunk;
+}
+
+static void test_uma_budget_pressure_policy(void) {
+    const uint64_t mib = 1ULL << 20;
+    /* 8 GB UMA (~3.3 GiB heap): threshold = ~1126 MiB */
+    const uint64_t heap8g = 3380ULL * mib;
+    CHECK(test_uma_pressure_threshold(heap8g) == heap8g / 3ULL);
+    /* Plentiful headroom (2000 MiB) -> keep 1 working chunk (32 MiB) for zero scroll thrash */
+    CHECK(test_uma_effective_unused_limit(32ULL * mib, heap8g, 2200ULL * mib, 200ULL * mib) == 32ULL * mib);
+    /* Tight headroom (900 MiB < 1126 MiB) -> drop maxUnusedMemory to 0 immediately */
+    CHECK(test_uma_effective_unused_limit(32ULL * mib, heap8g, 1100ULL * mib, 200ULL * mib) == 0ULL);
+    /* Over-budget -> 0 without unsigned underflow */
+    CHECK(test_uma_effective_unused_limit(16ULL * mib, heap8g, 150ULL * mib, 200ULL * mib) == 0ULL);
+    /* 12 GB / 16 GB UMA: threshold capped at 1536 MiB */
+    CHECK(test_uma_pressure_threshold(5800ULL * mib) == 1536ULL * mib);
+    CHECK(test_uma_pressure_threshold(7800ULL * mib) == 1536ULL * mib);
+    /* Small heap: floor at 512 MiB */
+    CHECK(test_uma_pressure_threshold(1200ULL * mib) == 512ULL * mib);
+    g_tests_run++;
+}
+
 int main(void) {
     test_kmd_alloc_abi_and_codec_enum_alignment();
     test_optimal_shared_tiling_and_storage_bit();
@@ -673,6 +708,7 @@ int main(void) {
     test_dxva_synth_vp9_and_av1();
     test_deferred_retirement_queue();
     test_so_alias_shader_cache_and_decl_translation();
+    test_uma_budget_pressure_policy();
     printf("[PASS] test_d3d11_dxvk_host: ALL %d test groups passed (ASan+UBSan clean)!\n", g_tests_run);
     return 0;
 }

@@ -1441,13 +1441,33 @@ def main() -> None:
         "    VkDeviceSize maxUnusedMemory = pool.maxChunkSize;\n"
         "\n"
         "    if (&pool == &type.mappedPool)\n"
-        "      maxUnusedMemory *= 4u;\n",
+        "      maxUnusedMemory *= 4u;\n"
+        "\n"
+        "    // Factor current memory allocation into the decision to free chunks\n"
+        "    VkDeviceSize heapBudget = type.heap->memoryBudget;\n"
+        "    VkDeviceSize heapAllocated = getMemoryStats(type.heap->index).memoryAllocated;\n",
         "    bool isUma = m_device->isUnifiedMemoryArchitecture();\n"
         "    VkDeviceSize maxUnusedMemory = pool.maxChunkSize;\n"
         "\n"
         "    if (!isUma && &pool == &type.mappedPool)\n"
-        "      maxUnusedMemory *= 4u;\n",
-        "dxvk_memory.cpp: keep 1 working empty chunk while active on UMA (freed after 5s idle) to avoid per-frame alloc thrashing",
+        "      maxUnusedMemory *= 4u;\n"
+        "\n"
+        "    // Factor current memory allocation into the decision to free chunks\n"
+        "    VkDeviceSize heapBudget = type.heap->memoryBudget;\n"
+        "    VkDeviceSize heapAllocated = getMemoryStats(type.heap->index).memoryAllocated;\n"
+        "\n"
+        "    if (isUma && m_device->features().extMemoryBudget && heapBudget > 0u) {\n"
+        "      // VK_EXT_memory_budget reflects real-time system + KMD GPU headroom.\n"
+        "      // Keep 1 working empty chunk while memory is plentiful (zero per-frame\n"
+        "      // alloc/SMMU thrashing), and drop maxUnusedMemory to 0 under pressure\n"
+        "      // so concurrent processes release empty chunks immediately.\n"
+        "      VkDeviceSize headroom = heapBudget > heapAllocated ? (heapBudget - heapAllocated) : 0u;\n"
+        "      VkDeviceSize pressureThreshold = std::clamp<VkDeviceSize>(\n"
+        "        type.heap->properties.size / 3u, 512ull << 20, 1536ull << 20);\n"
+        "      if (headroom < pressureThreshold)\n"
+        "        maxUnusedMemory = 0u;\n"
+        "    }\n",
+        "dxvk_memory.cpp: keep 1 working empty chunk while headroom is plentiful on UMA and drop to 0 under VK_EXT_memory_budget pressure",
     )
 
     replace_once(
@@ -1524,6 +1544,68 @@ def main() -> None:
         "    return std::max(size, DxvkMemoryPool::MinChunkSize);\n"
         "  }\n",
         "dxvk_memory.cpp: cap UMA maxChunkSize to 32 MiB device / 16 MiB mapped",
+    )
+
+    replace_once(
+        root / "src/dxvk/dxvk_memory.cpp",
+        "  void DxvkMemoryAllocator::performTimedTasksLocked(high_resolution_clock::time_point currentTime) {\n"
+        "    // Re-query current memory budgets\n"
+        "    updateMemoryHeapBudgets();\n"
+        "\n"
+        "    // Periodically free unused memory chunks and update\n"
+        "    // memory allocation statistics for the adapter.\n"
+        "    for (uint32_t i = 0; i < m_memHeapCount; i++)\n"
+        "      freeEmptyChunksInHeap(m_memHeaps[i], 0, currentTime);\n"
+        "\n"
+        "    // Periodically clean up unused cached allocations\n"
+        "    for (uint32_t i = 0; i < m_memTypeCount; i++) {\n"
+        "      if (m_memTypes[i].sharedCache)\n"
+        "        m_memTypes[i].sharedCache->cleanupUnusedFromLockedAllocator(currentTime);\n"
+        "    }\n",
+        "  void DxvkMemoryAllocator::performTimedTasksLocked(high_resolution_clock::time_point currentTime) {\n"
+        "    // Re-query current memory budgets\n"
+        "    updateMemoryHeapBudgets();\n"
+        "\n"
+        "    bool umaPressure = false;\n"
+        "    if (m_device->isUnifiedMemoryArchitecture() && m_device->features().extMemoryBudget) {\n"
+        "      for (uint32_t i = 0; i < m_memHeapCount; i++) {\n"
+        "        VkDeviceSize hb = m_memHeaps[i].memoryBudget;\n"
+        "        if (hb > 0u) {\n"
+        "          VkDeviceSize ha = getMemoryStats(i).memoryAllocated;\n"
+        "          VkDeviceSize headroom = hb > ha ? (hb - ha) : 0u;\n"
+        "          VkDeviceSize pressureThreshold = std::clamp<VkDeviceSize>(\n"
+        "            m_memHeaps[i].properties.size / 3u, 512ull << 20, 1536ull << 20);\n"
+        "          if (headroom < pressureThreshold) {\n"
+        "            umaPressure = true;\n"
+        "            break;\n"
+        "          }\n"
+        "        }\n"
+        "      }\n"
+        "    }\n"
+        "\n"
+        "    // Under UMA budget pressure, flush cached suballocations before freeing\n"
+        "    // empty chunks so chunks pinned by idle sharedCache entries are reclaimed\n"
+        "    // immediately on this 500 ms tick.\n"
+        "    if (umaPressure) {\n"
+        "      for (uint32_t i = 0; i < m_memTypeCount; i++) {\n"
+        "        if (m_memTypes[i].sharedCache)\n"
+        "          m_memTypes[i].sharedCache->cleanupAllFromLockedAllocator();\n"
+        "      }\n"
+        "    }\n"
+        "\n"
+        "    // Periodically free unused memory chunks and update\n"
+        "    // memory allocation statistics for the adapter.\n"
+        "    for (uint32_t i = 0; i < m_memHeapCount; i++)\n"
+        "      freeEmptyChunksInHeap(m_memHeaps[i], 0, currentTime);\n"
+        "\n"
+        "    // Periodically clean up unused cached allocations\n"
+        "    if (!umaPressure) {\n"
+        "      for (uint32_t i = 0; i < m_memTypeCount; i++) {\n"
+        "        if (m_memTypes[i].sharedCache)\n"
+        "          m_memTypes[i].sharedCache->cleanupUnusedFromLockedAllocator(currentTime);\n"
+        "      }\n"
+        "    }\n",
+        "dxvk_memory.cpp: flush sharedCache before freeing empty chunks under UMA VK_EXT_memory_budget pressure",
     )
 
     replace_once(
