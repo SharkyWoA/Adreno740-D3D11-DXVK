@@ -496,6 +496,50 @@ static void test_dxva_synth_vp9_and_av1(void) {
     uint8_t out2[128];
     size_t av1_len2 = a740_dxva_synth_av1(&pp, out, av1_len, out2, sizeof(out2));
     CHECK(av1_len2 == av1_len && memcmp(out2, out, av1_len) == 0);
+
+    /* Full DXVA AV1 struct sizes & stateful OBU_FRAME synthesizer check */
+    CHECK(sizeof(A740DxvaPicEntryAV1)  == 36u);
+    CHECK(sizeof(A740DxvaPicParamsAV1) == 912u);
+    CHECK(sizeof(A740DxvaTileAV1)      == 16u);
+
+    A740DxvaAv1State av1st;
+    memset(&av1st, 0, sizeof(av1st));
+    A740DxvaPicParamsAV1 av1pp;
+    memset(&av1pp, 0, sizeof(av1pp));
+    av1pp.width = 1280u; av1pp.height = 720u;
+    av1pp.max_width = 1280u; av1pp.max_height = 720u;
+    av1pp.CurrPicTextureIndex = 0u;
+    av1pp.superres_denom = 8u;
+    av1pp.bitdepth = 8u;
+    av1pp.seq_profile = 0u;
+    av1pp.tiles.cols = 2u; av1pp.tiles.rows = 1u;
+    av1pp.tiles.widths[0] = 5u; av1pp.tiles.widths[1] = 5u;
+    av1pp.tiles.heights[0] = 6u;
+    av1pp.CodingParamToolFlags = (1u << 0) | (1u << 9) | (1u << 10) | (1u << 26);
+    av1pp.FormatAndPictureInfoFlags = (0u) | (1u << 2) | (1u << 4) | (1u << 5); /* KEY, show=1, 4:2:0 */
+    av1pp.primary_ref_frame = 7u;
+    av1pp.order_hint = 0u;
+    av1pp.order_hint_bits = 7u;
+    av1pp.quantization.base_qindex = 128u;
+    av1pp.quantization.qm_y = av1pp.quantization.qm_u = av1pp.quantization.qm_v = 0xFFu;
+    memset(av1pp.RefFrameMapTextureIndex, 0xFF, 8u);
+    const uint8_t raw_tiles[12] = { 0xAA,0xBB,0xCC,0xDD,0xEE, 0x11,0x22,0x33,0x44,0x55,0x66,0x77 };
+    A740DxvaTileAV1 dtiles[2];
+    memset(dtiles, 0, sizeof(dtiles));
+    dtiles[0].DataOffset = 0u; dtiles[0].DataSize = 5u; dtiles[0].row = 0u; dtiles[0].column = 0u;
+    dtiles[1].DataOffset = 5u; dtiles[1].DataSize = 7u; dtiles[1].row = 0u; dtiles[1].column = 1u;
+    uint8_t av1_frame_out[512];
+    size_t flen = a740_dxva_synth_av1_frame(
+        &av1st, &av1pp, dtiles, 2u, raw_tiles, sizeof(raw_tiles), av1_frame_out, sizeof(av1_frame_out));
+    CHECK(flen > 20u);
+    /* Must start with OBU_TEMPORAL_DELIMITER (0x12 0x00) + OBU_SEQUENCE_HEADER (0x0A) */
+    CHECK(av1_frame_out[0] == 0x12u && av1_frame_out[1] == 0x00u);
+    CHECK(av1_frame_out[2] == 0x0Au);
+    CHECK(a740_dxva_av1_has_seq_hdr(av1_frame_out, flen));
+    /* Tail must end with tile1 payload verbatim */
+    CHECK(memcmp(av1_frame_out + flen - 7u, raw_tiles + 5u, 7u) == 0);
+    /* All 8 DPB slots must now point to tex_idx=0 after KEY+show=1 */
+    for (int s = 0; s < 8; s++) CHECK(av1st.slots[s].valid && av1st.slots[s].tex_idx == 0u);
     g_tests_run++;
 }
 

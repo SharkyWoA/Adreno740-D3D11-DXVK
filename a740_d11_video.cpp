@@ -30,6 +30,9 @@ static_assert(A740_IRIS_CODEC_H264 == IRIS_CODEC_H264, "H264 codec enum mismatch
 static_assert(A740_IRIS_CODEC_HEVC == IRIS_CODEC_HEVC, "HEVC codec enum mismatch");
 static_assert(A740_IRIS_CODEC_VP9  == IRIS_CODEC_VP9,  "VP9 codec enum mismatch");
 static_assert(A740_IRIS_CODEC_AV1  == IRIS_CODEC_AV1,  "AV1 codec enum mismatch");
+static_assert(sizeof(A740DxvaPicEntryAV1)  == 36u,  "DXVA_PicEntry_AV1 size mismatch");
+static_assert(sizeof(A740DxvaPicParamsAV1) == 912u, "DXVA_PicParams_AV1 size mismatch");
+static_assert(sizeof(A740DxvaTileAV1)      == 16u,  "DXVA_Tile_AV1 size mismatch");
 
 /* =========================================================================
  * Private Driver Objects
@@ -99,6 +102,7 @@ struct A740VideoDecoder {
     size_t                          ioCap;
     uint8_t                        *packBuf;
     size_t                          packCap;
+    A740DxvaAv1State                av1State;
 };
 
 struct A740VideoProcessorEnum {
@@ -186,12 +190,13 @@ static bool a740_video_av1_dxva_enabled(void) {
     static int s_cached = -1;
     if (s_cached < 0) {
         char buf[16];
-        /* Microsoft DXVA AV1 supplies raw tile payloads without OBU_FRAME_HEADER;
-         * SM8550 Iris v3 is a stateful frame-level OBU decoder (full AV1 HW
-         * decode is exposed via WinQcomIrisMft Media Foundation MFT). Keep
-         * tile-only DXVA AV1 opt-in so browsers/players never render green frames. */
+        /* Default ON: synthesizes full AV1 OBU_TEMPORAL_DELIMITER +
+         * OBU_SEQUENCE_HEADER + OBU_FRAME (uncompressed_header + tile_group_obu)
+         * from DXVA_PicParams_AV1 + DXVA_Tile_AV1[] with 8-slot DPB tracking for
+         * SM8550 Iris v3 hardware decode. Set ADRENO_D3D11_VIDEO_ENABLE_AV1_DXVA=0
+         * only for A/B diagnostics. */
         DWORD n = GetEnvironmentVariableA("ADRENO_D3D11_VIDEO_ENABLE_AV1_DXVA", buf, sizeof(buf));
-        s_cached = (n > 0 && buf[0] == '1') ? 1 : 0;
+        s_cached = (n > 0 && buf[0] == '0') ? 0 : 1;
     }
     return s_cached != 0;
 }
@@ -1085,11 +1090,23 @@ static HRESULT a740_video_execute_frame(A740D11Device *dev, A740VideoDecoder *de
             normLen = a740_dxva_synth_vp9(dec->bsBuf, dec->bsLen, dec->normBuf, dec->normCap);
             break;
         case A740_IRIS_CODEC_AV1: {
-            const A740DxvaPicParamsAV1Head *pp =
-                (dec->ppBuf && dec->ppLen >= sizeof(A740DxvaPicParamsAV1Head))
-                    ? reinterpret_cast<const A740DxvaPicParamsAV1Head *>(dec->ppBuf)
-                    : NULL;
-            normLen = a740_dxva_synth_av1(pp, dec->bsBuf, dec->bsLen, dec->normBuf, dec->normCap);
+            if (dec->ppBuf && dec->ppLen >= sizeof(A740DxvaPicParamsAV1) &&
+                dec->scBuf && dec->scLen >= sizeof(A740DxvaTileAV1)) {
+                const A740DxvaPicParamsAV1 *pp =
+                    reinterpret_cast<const A740DxvaPicParamsAV1 *>(dec->ppBuf);
+                const A740DxvaTileAV1 *av1Tiles =
+                    reinterpret_cast<const A740DxvaTileAV1 *>(dec->scBuf);
+                const size_t numAv1Tiles = dec->scLen / sizeof(A740DxvaTileAV1);
+                normLen = a740_dxva_synth_av1_frame(
+                    &dec->av1State, pp, av1Tiles, numAv1Tiles,
+                    dec->bsBuf, dec->bsLen, dec->normBuf, dec->normCap);
+            } else {
+                const A740DxvaPicParamsAV1Head *pp =
+                    (dec->ppBuf && dec->ppLen >= sizeof(A740DxvaPicParamsAV1Head))
+                        ? reinterpret_cast<const A740DxvaPicParamsAV1Head *>(dec->ppBuf)
+                        : NULL;
+                normLen = a740_dxva_synth_av1(pp, dec->bsBuf, dec->bsLen, dec->normBuf, dec->normCap);
+            }
             break;
         }
         default:
@@ -1271,10 +1288,17 @@ static HRESULT APIENTRY Video_DecoderSubmitBuffers(
                 if (FAILED(hr))
                     return hr;
                 if (baseBsOff > 0u) {
-                    size_t added = bd->DataSize / sizeof(A740DxvaSliceShort);
-                    A740DxvaSliceShort *sc = reinterpret_cast<A740DxvaSliceShort *>(dec->scBuf + prevScLen);
-                    for (size_t k = 0; k < added; k++)
-                        sc[k].BSNALunitDataLocation += static_cast<uint32_t>(baseBsOff);
+                    if (dec->codec == A740_IRIS_CODEC_AV1) {
+                        size_t added = bd->DataSize / sizeof(A740DxvaTileAV1);
+                        A740DxvaTileAV1 *tc = reinterpret_cast<A740DxvaTileAV1 *>(dec->scBuf + prevScLen);
+                        for (size_t k = 0; k < added; k++)
+                            tc[k].DataOffset += static_cast<uint32_t>(baseBsOff);
+                    } else {
+                        size_t added = bd->DataSize / sizeof(A740DxvaSliceShort);
+                        A740DxvaSliceShort *sc = reinterpret_cast<A740DxvaSliceShort *>(dec->scBuf + prevScLen);
+                        for (size_t k = 0; k < added; k++)
+                            sc[k].BSNALunitDataLocation += static_cast<uint32_t>(baseBsOff);
+                    }
                 }
                 dec->scLen = need;
                 break;
