@@ -593,6 +593,90 @@ VOID APIENTRY a740_create_resource(
     resource->base.IsPresentable = is_primary ? TRUE : FALSE;
     resource->base.IsShared      = is_shared ? TRUE : FALSE;
 
+    /* Zero-copy Turnip Vulkan WSI Present-Only Shell: wrap the app's own Turnip
+     * scanout BO directly into a WDDM KMD allocation with ZERO DXVK device,
+     * ZERO second Turnip BO, and ZERO CopyResource indirection. */
+    if (device->wsi_shell_mode) {
+        if (pArgs->ResourceDimension != D3D10DDIRESOURCE_TEXTURE2D ||
+            !(is_primary || bind_present) || !device->wsi_shell) {
+            A740_ERR("CreateResource(WSI shell): unexpected resource dim=%u bind=0x%x prim=%d",
+                     (unsigned)pArgs->ResourceDimension, (unsigned)pArgs->BindFlags, is_primary ? 1 : 0);
+            tritonSetError(&device->base, E_NOTIMPL);
+            return;
+        }
+        uint32_t slot = 0u, gem_bo = 0u;
+        if (!a740_d11_wsi_shell_pop_bo(device->wsi_shell,
+                                       resource->base.Width, resource->base.Height,
+                                       &slot, &gem_bo)) {
+            A740_ERR("CreateResource(WSI shell): BO pop failed (%ux%u cursor=%u count=%u)",
+                     resource->base.Width, resource->base.Height,
+                     device->wsi_shell->alloc_cursor, device->wsi_shell->bo_count);
+            tritonSetError(&device->base, E_OUTOFMEMORY);
+            return;
+        }
+
+        struct topazgpu_alloc ta;
+        if (!a740_d11_pack_alloc(
+                &ta, resource->base.Width, resource->base.Height,
+                device->wsi_shell->pitch, (uint32_t)resource->base.Format,
+                gem_bo, device->wsi_shell->bo_offset, (uint64_t)device->wsi_shell->size,
+                0u, 0u, 1u, 1u, 1u,
+                is_primary, is_primary ? pArgs->pPrimaryDesc->VidPnSourceId : 0u,
+                false)) {
+            A740_ERR("CreateResource(WSI shell): topazgpu_alloc pack failed (%ux%u pitch=%u sz=%u bo=%u)",
+                     resource->base.Width, resource->base.Height,
+                     device->wsi_shell->pitch, device->wsi_shell->size, gem_bo);
+            tritonSetError(&device->base, E_OUTOFMEMORY);
+            return;
+        }
+        if (is_primary) {
+            ta.reserved[2] = pArgs->pPrimaryDesc->ModeDesc.RefreshRate.Numerator;
+            ta.reserved[3] = pArgs->pPrimaryDesc->ModeDesc.RefreshRate.Denominator;
+        }
+        if (bind_present && !is_primary)
+            ta.flags |= TOPAZGPU_ALLOC_F_PRESENT;
+
+        D3DDDI_ALLOCATIONINFO2 ai = {0};
+        ai.pPrivateDriverData    = &ta;
+        ai.PrivateDriverDataSize = sizeof(ta);
+        ai.Flags.Primary         = is_primary ? 1u : 0u;
+        if (is_primary)
+            ai.VidPnSourceId     = pArgs->pPrimaryDesc->VidPnSourceId;
+
+        D3DDDICB_ALLOCATE allocate = {0};
+        allocate.hResource        = hRTResource.handle;
+        allocate.NumAllocations   = 1;
+        allocate.pAllocationInfo2 = &ai;
+
+        HRESULT whr = device->base.KTCallbacks.pfnAllocateCb(device->base.hRTDevice.handle, &allocate);
+        if (FAILED(whr) || ai.hAllocation == 0) {
+            A740_ERR("CreateResource(WSI shell): pfnAllocateCb failed hr=0x%08lx bo=%u slot=%u",
+                     (unsigned long)whr, gem_bo, slot);
+            tritonSetError(&device->base, FAILED(whr) ? whr : E_OUTOFMEMORY);
+            return;
+        }
+
+        resource->base.hKMAllocation = ai.hAllocation;
+        resource->base.hKMResource   = allocate.hKMResource;
+        resource->gem_bo             = gem_bo;
+        resource->wsi_slot           = slot;
+        resource->owns_km_alloc      = TRUE;
+        resource->is_optimal_shared  = FALSE;
+
+        whr = a740_make_resident(device, ai.hAllocation);
+        if (FAILED(whr)) {
+            a740_destroy_resource(hDevice, hResource);
+            tritonSetError(&device->base, whr);
+            return;
+        }
+        resource->is_resident = (device->base.hPagingQueue != 0) ? TRUE : FALSE;
+        A740_INFO("CreateResource(WSI zero-copy): slot=%u %ux%u fmt=%u bo=%u alloc=0x%x pitch=%u",
+                  slot, resource->base.Width, resource->base.Height,
+                  (unsigned)resource->base.Format, gem_bo, (unsigned)ai.hAllocation,
+                  device->wsi_shell->pitch);
+        return;
+    }
+
     D3D11_USAGE usage = D3D11_USAGE_DEFAULT;
     UINT cpu_access = 0, bind = 0, misc = 0;
     tritonTranslateUsage(pArgs, &usage, &cpu_access, &bind, &misc);

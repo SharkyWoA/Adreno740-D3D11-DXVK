@@ -604,8 +604,9 @@ HRESULT APIENTRY a740_dxgi_blt1(DXGI_DDI_ARG_BLT1 *pArgs) {
               (void *)src, src->base.Width, src->base.Height, (unsigned)src->base.Format,
               (void *)dst, dst->base.Width, dst->base.Height, (unsigned)dst->base.Format,
               (unsigned)pArgs->Flags.Value);
-    if (!dst->base.pResource || !src->base.pResource) {
-        A740_ERR("Blt1: missing pResource (src=%p dst=%p)",
+    if (device->wsi_shell_mode || !dst->base.pResource || !src->base.pResource) {
+        A740_ERR("Blt1: missing pResource (shell=%d src=%p dst=%p)",
+                 device->wsi_shell_mode ? 1 : 0,
                  (void *)src->base.pResource, (void *)dst->base.pResource);
         return E_INVALIDARG;
     }
@@ -838,8 +839,14 @@ HRESULT APIENTRY a740_dxgi_rotate_resource_identities(DXGI_DDI_ARG_ROTATE_RESOUR
     A740D11Resource *new_back = (A740D11Resource *)(uintptr_t)pArgs->pResources[0];
     if (new_back) {
         new_back->needs_scanout_wait = (new_back->gem_bo != 0u) ? TRUE : FALSE;
+        if (device->wsi_shell_mode && device->wsi_shell) {
+            InterlockedExchange((volatile LONG *)&device->wsi_shell->current_slot, (LONG)new_back->wsi_slot);
+        }
     }
     ReleaseSRWLockExclusive(&device->base.viewListLock);
+
+    if (device->wsi_shell_mode)
+        return S_OK;
 
     for (UINT i = 0; i < pArgs->Resources; i++) {
         A740D11Resource *r = (A740D11Resource *)(uintptr_t)pArgs->pResources[i];

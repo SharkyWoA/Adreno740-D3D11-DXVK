@@ -120,6 +120,358 @@ VOID APIENTRY a740_check_format_support(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Fo
     *pOut = a740_d11_augment_format_support((uint32_t)Format, *pOut);
 }
 
+static DXGI_FORMAT a740_direct_flip_canonical_format(DXGI_FORMAT fmt) {
+    switch (fmt) {
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+        case DXGI_FORMAT_B8G8R8X8_UNORM:
+        case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+            return DXGI_FORMAT_B8G8R8A8_UNORM;
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+            return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case DXGI_FORMAT_R10G10B10A2_UNORM:
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+            return DXGI_FORMAT_R10G10B10A2_UNORM;
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+            return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        default:
+            return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+/* Accepts both DXVK-backed resources and zero-DXVK WSI Present-Only shell
+ * resources (which have hKMAllocation != 0 and pResource == NULL) so Win11
+ * Direct Flip / Independent Flip stays active for zero-copy Vulkan WSI. */
+VOID APIENTRY a740_check_direct_flip_support(
+    D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE hRes, D3D10DDI_HRESOURCE hRes2,
+    UINT flags, BOOL *pSupported)
+{
+    (void)hDev; (void)flags;
+    if (!pSupported)
+        return;
+    *pSupported = FALSE;
+
+    PTRITON_RESOURCE r1 = (PTRITON_RESOURCE)hRes.pDrvPrivate;
+    PTRITON_RESOURCE r2 = (PTRITON_RESOURCE)hRes2.pDrvPrivate;
+    if (!r1 || !r2)
+        return;
+    if ((!r1->pResource && r1->hKMAllocation == 0) ||
+        (!r2->pResource && r2->hKMAllocation == 0))
+        return;
+    if (r1->Dimension != D3D10DDIRESOURCE_TEXTURE2D ||
+        r2->Dimension != D3D10DDIRESOURCE_TEXTURE2D)
+        return;
+    if (r1->Width == 0 || r1->Height == 0 ||
+        r1->Width != r2->Width || r1->Height != r2->Height)
+        return;
+    if (r1->MipLevels > 1 || r2->MipLevels > 1 ||
+        r1->ArraySize > 1 || r2->ArraySize > 1 ||
+        r1->SampleDesc.Count > 1 || r2->SampleDesc.Count > 1)
+        return;
+
+    DXGI_FORMAT f1 = a740_direct_flip_canonical_format(r1->Format);
+    DXGI_FORMAT f2 = a740_direct_flip_canonical_format(r2->Format);
+    if (f1 == DXGI_FORMAT_UNKNOWN || f1 != f2)
+        return;
+
+    BOOL p1 = r1->IsPresentable || ((r1->BindFlags & D3D10_DDI_BIND_PRESENT) != 0);
+    BOOL p2 = r2->IsPresentable || ((r2->BindFlags & D3D10_DDI_BIND_PRESENT) != 0);
+    if (!p1 || !p2)
+        return;
+
+    *pSupported = TRUE;
+}
+
+/* =========================================================================
+ * Turnip Vulkan WSI Zero-Copy Present-Only Shell DDI Stubs
+ * Exact APIENTRY (__stdcall on x86 WOW64) signatures so stack cleanup matches.
+ * ========================================================================= */
+static VOID APIENTRY a740_wsi_flush(D3D10DDI_HDEVICE h) { (void)h; }
+static BOOL APIENTRY a740_wsi_flush11_1(D3D10DDI_HDEVICE h, UINT f) { (void)h; (void)f; return TRUE; }
+static BOOL APIENTRY a740_wsi_flush_wddm2_0(D3D10DDI_HDEVICE h, UINT ct, UINT f) { (void)h; (void)ct; (void)f; return TRUE; }
+static VOID APIENTRY a740_wsi_sync_token(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE r, HANDLE s) { (void)h; (void)r; (void)s; }
+static SIZE_T APIENTRY a740_wsi_calc_blend_10(D3D10DDI_HDEVICE h, const D3D10_1_DDI_BLEND_DESC *d) { (void)h; (void)d; return sizeof(void *); }
+static SIZE_T APIENTRY a740_wsi_calc_blend(D3D10DDI_HDEVICE h, const D3D11_1_DDI_BLEND_DESC *d) { (void)h; (void)d; return sizeof(void *); }
+static VOID APIENTRY a740_wsi_create_blend_10(D3D10DDI_HDEVICE h, const D3D10_1_DDI_BLEND_DESC *d, D3D10DDI_HBLENDSTATE s, D3D10DDI_HRTBLENDSTATE rt) { (void)h; (void)d; (void)s; (void)rt; }
+static VOID APIENTRY a740_wsi_create_blend(D3D10DDI_HDEVICE h, const D3D11_1_DDI_BLEND_DESC *d, D3D10DDI_HBLENDSTATE s, D3D10DDI_HRTBLENDSTATE rt) { (void)h; (void)d; (void)s; (void)rt; }
+static VOID APIENTRY a740_wsi_destroy_blend(D3D10DDI_HDEVICE h, D3D10DDI_HBLENDSTATE s) { (void)h; (void)s; }
+static VOID APIENTRY a740_wsi_set_blend(D3D10DDI_HDEVICE h, D3D10DDI_HBLENDSTATE s, const FLOAT bf[4], UINT sm) { (void)h; (void)s; (void)bf; (void)sm; }
+static SIZE_T APIENTRY a740_wsi_calc_dss(D3D10DDI_HDEVICE h, const D3D10_DDI_DEPTH_STENCIL_DESC *d) { (void)h; (void)d; return sizeof(void *); }
+static VOID APIENTRY a740_wsi_create_dss(D3D10DDI_HDEVICE h, const D3D10_DDI_DEPTH_STENCIL_DESC *d, D3D10DDI_HDEPTHSTENCILSTATE s, D3D10DDI_HRTDEPTHSTENCILSTATE rt) { (void)h; (void)d; (void)s; (void)rt; }
+static VOID APIENTRY a740_wsi_destroy_dss(D3D10DDI_HDEVICE h, D3D10DDI_HDEPTHSTENCILSTATE s) { (void)h; (void)s; }
+static VOID APIENTRY a740_wsi_set_dss(D3D10DDI_HDEVICE h, D3D10DDI_HDEPTHSTENCILSTATE s, UINT sr) { (void)h; (void)s; (void)sr; }
+static SIZE_T APIENTRY a740_wsi_calc_rs_10(D3D10DDI_HDEVICE h, const D3D10_DDI_RASTERIZER_DESC *d) { (void)h; (void)d; return sizeof(void *); }
+static SIZE_T APIENTRY a740_wsi_calc_rs(D3D10DDI_HDEVICE h, const D3D11_1_DDI_RASTERIZER_DESC *d) { (void)h; (void)d; return sizeof(void *); }
+static SIZE_T APIENTRY a740_wsi_calc_rs_2_0(D3D10DDI_HDEVICE h, const D3DWDDM2_0DDI_RASTERIZER_DESC *d) { (void)h; (void)d; return sizeof(void *); }
+static VOID APIENTRY a740_wsi_create_rs_10(D3D10DDI_HDEVICE h, const D3D10_DDI_RASTERIZER_DESC *d, D3D10DDI_HRASTERIZERSTATE s, D3D10DDI_HRTRASTERIZERSTATE rt) { (void)h; (void)d; (void)s; (void)rt; }
+static VOID APIENTRY a740_wsi_create_rs(D3D10DDI_HDEVICE h, const D3D11_1_DDI_RASTERIZER_DESC *d, D3D10DDI_HRASTERIZERSTATE s, D3D10DDI_HRTRASTERIZERSTATE rt) { (void)h; (void)d; (void)s; (void)rt; }
+static VOID APIENTRY a740_wsi_create_rs_2_0(D3D10DDI_HDEVICE h, const D3DWDDM2_0DDI_RASTERIZER_DESC *d, D3D10DDI_HRASTERIZERSTATE s, D3D10DDI_HRTRASTERIZERSTATE rt) { (void)h; (void)d; (void)s; (void)rt; }
+static VOID APIENTRY a740_wsi_destroy_rs(D3D10DDI_HDEVICE h, D3D10DDI_HRASTERIZERSTATE s) { (void)h; (void)s; }
+static VOID APIENTRY a740_wsi_set_rs(D3D10DDI_HDEVICE h, D3D10DDI_HRASTERIZERSTATE s) { (void)h; (void)s; }
+static SIZE_T APIENTRY a740_wsi_calc_sampler(D3D10DDI_HDEVICE h, const D3D10_DDI_SAMPLER_DESC *d) { (void)h; (void)d; return sizeof(void *); }
+static VOID APIENTRY a740_wsi_create_sampler(D3D10DDI_HDEVICE h, const D3D10_DDI_SAMPLER_DESC *d, D3D10DDI_HSAMPLER s, D3D10DDI_HRTSAMPLER rt) { (void)h; (void)d; (void)s; (void)rt; }
+static VOID APIENTRY a740_wsi_destroy_sampler(D3D10DDI_HDEVICE h, D3D10DDI_HSAMPLER s) { (void)h; (void)s; }
+static VOID APIENTRY a740_wsi_set_samplers(D3D10DDI_HDEVICE h, UINT a, UINT b, const D3D10DDI_HSAMPLER *s) { (void)h; (void)a; (void)b; (void)s; }
+static VOID APIENTRY a740_wsi_set_srvs(D3D10DDI_HDEVICE h, UINT a, UINT b, const D3D10DDI_HSHADERRESOURCEVIEW *s) { (void)h; (void)a; (void)b; (void)s; }
+static VOID APIENTRY a740_wsi_set_cbs_10(D3D10DDI_HDEVICE h, UINT a, UINT b, const D3D10DDI_HRESOURCE *s) { (void)h; (void)a; (void)b; (void)s; }
+static VOID APIENTRY a740_wsi_set_cbs_11_1(D3D10DDI_HDEVICE h, UINT a, UINT b, const D3D10DDI_HRESOURCE *s, const UINT *c, const UINT *d) { (void)h; (void)a; (void)b; (void)s; (void)c; (void)d; }
+static VOID APIENTRY a740_wsi_set_shader(D3D10DDI_HDEVICE h, D3D10DDI_HSHADER s) { (void)h; (void)s; }
+static VOID APIENTRY a740_wsi_set_rts(D3D10DDI_HDEVICE h, const D3D10DDI_HRENDERTARGETVIEW *r, UINT a, UINT b, D3D10DDI_HDEPTHSTENCILVIEW d, const D3D11DDI_HUNORDEREDACCESSVIEW *u, const UINT *c, UINT e, UINT f, UINT g, UINT k) { (void)h; (void)r; (void)a; (void)b; (void)d; (void)u; (void)c; (void)e; (void)f; (void)g; (void)k; }
+static VOID APIENTRY a740_wsi_set_uavs(D3D10DDI_HDEVICE h, UINT a, UINT b, const D3D11DDI_HUNORDEREDACCESSVIEW *u, const UINT *c) { (void)h; (void)a; (void)b; (void)u; (void)c; }
+static VOID APIENTRY a740_wsi_set_viewports(D3D10DDI_HDEVICE h, UINT a, UINT b, const D3D10_DDI_VIEWPORT *v) { (void)h; (void)a; (void)b; (void)v; }
+static VOID APIENTRY a740_wsi_set_scissors(D3D10DDI_HDEVICE h, UINT a, UINT b, const D3D10_DDI_RECT *r) { (void)h; (void)a; (void)b; (void)r; }
+static VOID APIENTRY a740_wsi_set_topology(D3D10DDI_HDEVICE h, D3D10_DDI_PRIMITIVE_TOPOLOGY t) { (void)h; (void)t; }
+static VOID APIENTRY a740_wsi_set_layout(D3D10DDI_HDEVICE h, D3D10DDI_HELEMENTLAYOUT l) { (void)h; (void)l; }
+static VOID APIENTRY a740_wsi_set_vbs(D3D10DDI_HDEVICE h, UINT a, UINT b, const D3D10DDI_HRESOURCE *r, const UINT *s, const UINT *o) { (void)h; (void)a; (void)b; (void)r; (void)s; (void)o; }
+static VOID APIENTRY a740_wsi_set_ib(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE r, DXGI_FORMAT f, UINT o) { (void)h; (void)r; (void)f; (void)o; }
+static VOID APIENTRY a740_wsi_set_so(D3D10DDI_HDEVICE h, UINT a, UINT b, const D3D10DDI_HRESOURCE *r, const UINT *o) { (void)h; (void)a; (void)b; (void)r; (void)o; }
+static VOID APIENTRY a740_wsi_set_pred(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY q, BOOL v) { (void)h; (void)q; (void)v; }
+static SIZE_T APIENTRY a740_wsi_calc_query(D3D10DDI_HDEVICE h, const D3D10DDIARG_CREATEQUERY *a) { (void)h; (void)a; return sizeof(void *); }
+static SIZE_T APIENTRY a740_wsi_calc_query_2_0(D3D10DDI_HDEVICE h, const D3DWDDM2_0DDIARG_CREATEQUERY *a) { (void)h; (void)a; return sizeof(void *); }
+static VOID APIENTRY a740_wsi_create_query(D3D10DDI_HDEVICE h, const D3D10DDIARG_CREATEQUERY *a, D3D10DDI_HQUERY q, D3D10DDI_HRTQUERY rt) { (void)h; (void)a; (void)q; (void)rt; }
+static VOID APIENTRY a740_wsi_create_query_2_0(D3D10DDI_HDEVICE h, const D3DWDDM2_0DDIARG_CREATEQUERY *a, D3D10DDI_HQUERY q, D3D10DDI_HRTQUERY rt) { (void)h; (void)a; (void)q; (void)rt; }
+static VOID APIENTRY a740_wsi_destroy_query(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY q) { (void)h; (void)q; }
+static VOID APIENTRY a740_wsi_query_begin_end(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY q) { (void)h; (void)q; }
+static VOID APIENTRY a740_wsi_query_get_data(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY q, VOID *pData, UINT sz, UINT fl) {
+    (void)h; (void)q; (void)fl;
+    if (pData && sz > 0u) {
+        memset(pData, 0, sz);
+        if (sz == sizeof(BOOL))
+            *(BOOL *)pData = TRUE;
+    }
+}
+static VOID APIENTRY a740_wsi_discard(D3D10DDI_HDEVICE h, D3D11DDI_HANDLETYPE t, VOID *v, const D3D10_DDI_RECT *r, UINT n) { (void)h; (void)t; (void)v; (void)r; (void)n; }
+static VOID APIENTRY a740_wsi_clear_rtv(D3D10DDI_HDEVICE h, D3D10DDI_HRENDERTARGETVIEW v, FLOAT c[4]) { (void)h; (void)v; (void)c; }
+static VOID APIENTRY a740_wsi_clear_dsv(D3D10DDI_HDEVICE h, D3D10DDI_HDEPTHSTENCILVIEW v, UINT fl, FLOAT d, UINT8 s) { (void)h; (void)v; (void)fl; (void)d; (void)s; }
+static VOID APIENTRY a740_wsi_clear_view(D3D10DDI_HDEVICE h, D3D11DDI_HANDLETYPE t, VOID *v, const FLOAT c[4], const D3D10_DDI_RECT *r, UINT n) { (void)h; (void)t; (void)v; (void)c; (void)r; (void)n; }
+static VOID APIENTRY a740_wsi_res_copy(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE d, D3D10DDI_HRESOURCE s) { (void)h; (void)d; (void)s; }
+static VOID APIENTRY a740_wsi_res_copy_region(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE d, UINT ds, UINT dx, UINT dy, UINT dz, D3D10DDI_HRESOURCE s, UINT ss, const D3D10_DDI_BOX *b) { (void)h; (void)d; (void)ds; (void)dx; (void)dy; (void)dz; (void)s; (void)ss; (void)b; }
+static VOID APIENTRY a740_wsi_res_copy_region_11_1(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE d, UINT ds, UINT dx, UINT dy, UINT dz, D3D10DDI_HRESOURCE s, UINT ss, const D3D10_DDI_BOX *b, UINT fl) { (void)h; (void)d; (void)ds; (void)dx; (void)dy; (void)dz; (void)s; (void)ss; (void)b; (void)fl; }
+
+/* Populate triton's process-global s_fmtCache / s_msaaCache ONCE from real
+ * DXVK + Turnip hardware capabilities, then immediately destroy the temporary
+ * DXVK device and VkInstance so zero-copy Vulkan WSI runs with ZERO persistent
+ * DXVK threads, ZERO second Turnip VkDevice, and ZERO second SMMU ASID while
+ * 100% satisfying Windows 11 d3d11.dll's strict FL10/FL11 format validation. */
+static HRESULT a740_wsi_warm_format_cache_once(void) {
+    static volatile LONG s_warm_state = 0; /* 0=cold, 1=warming, 2=warm */
+    LONG st = InterlockedCompareExchange(&s_warm_state, 0, 0);
+    if (st == 2)
+        return S_OK;
+    if (InterlockedCompareExchange(&s_warm_state, 1, 0) != 0) {
+        while (InterlockedCompareExchange(&s_warm_state, 0, 0) == 1)
+            SwitchToThread();
+        return (InterlockedCompareExchange(&s_warm_state, 0, 0) == 2) ? S_OK : E_FAIL;
+    }
+
+    HRESULT hr = E_FAIL;
+    VkInstance vk_inst = VK_NULL_HANDLE;
+    PFN_vkDestroyInstance vk_DestroyInstance = NULL;
+    IDXGIAdapter *dxvk_adapter = NULL;
+    ID3D11Device *raw_dev = NULL;
+    ID3D11DeviceContext *raw_ctx = NULL;
+    ID3D11Device1 *pDev1 = NULL;
+    ID3D11Device3 *pDev3 = NULL;
+    TRITON_DEVICE *tmp = (TRITON_DEVICE *)calloc(1, sizeof(*tmp));
+    if (!tmp) {
+        hr = E_OUTOFMEMORY;
+        goto out;
+    }
+
+    PFN_vkGetInstanceProcAddr gipa = a740_vk_get_shim_gipa();
+    if (!gipa)
+        goto out;
+    PFN_vkCreateInstance vk_CreateInstance = (PFN_vkCreateInstance)gipa(VK_NULL_HANDLE, "vkCreateInstance");
+    if (!vk_CreateInstance)
+        goto out;
+
+    VkApplicationInfo app_info = {
+        .sType              = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        .pApplicationName   = "Adreno740 WSI Format Probe",
+        .applicationVersion = 1,
+        .pEngineName        = "Adreno740 DXVK UMD",
+        .engineVersion      = VK_MAKE_API_VERSION(0, 2, 13, 0),
+#ifdef VK_API_VERSION_1_4
+        .apiVersion         = VK_API_VERSION_1_4,
+#else
+        .apiVersion         = VK_API_VERSION_1_3,
+#endif
+    };
+    VkInstanceCreateInfo inst_info = {
+        .sType            = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .pApplicationInfo = &app_info,
+    };
+    if (vk_CreateInstance(&inst_info, NULL, &vk_inst) != VK_SUCCESS || vk_inst == VK_NULL_HANDLE)
+        goto out;
+    vk_DestroyInstance = (PFN_vkDestroyInstance)gipa(vk_inst, "vkDestroyInstance");
+
+    A740VkInstanceInfo dxvk_inst_info = {
+        .loader_proc = gipa,
+        .instance    = vk_inst,
+    };
+    IDXGIFactory4 *factory = NULL;
+    hr = DXVK_CreateDXGIFactory(&dxvk_inst_info, &IID_IDXGIFactory4, (void **)&factory);
+    if (FAILED(hr) || !factory)
+        goto out;
+    hr = IDXGIFactory4_EnumAdapters(factory, 0, &dxvk_adapter);
+    IDXGIFactory4_Release(factory);
+    if (FAILED(hr) || !dxvk_adapter)
+        goto out;
+
+    D3D_FEATURE_LEVEL req_fl = D3D_FEATURE_LEVEL_11_0;
+    D3D_FEATURE_LEVEL got_fl = D3D_FEATURE_LEVEL_11_0;
+    hr = D3D11CreateDevice(dxvk_adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0,
+                           &req_fl, 1, D3D11_SDK_VERSION,
+                           &raw_dev, &got_fl, &raw_ctx);
+    if (FAILED(hr) || !raw_dev)
+        goto out;
+
+    hr = ID3D11Device_QueryInterface(raw_dev, &IID_ID3D11Device1, (void **)&pDev1);
+    if (FAILED(hr) || !pDev1)
+        goto out;
+    if (FAILED(ID3D11Device_QueryInterface(raw_dev, &IID_ID3D11Device3, (void **)&pDev3)))
+        pDev3 = NULL;
+
+    tmp->pDev1 = pDev1;
+    tmp->pDev3 = pDev3;
+    D3D10DDI_HDEVICE hTmp = { .pDrvPrivate = tmp };
+    static const UINT kSampleCounts[] = { 1u, 2u, 4u, 8u, 16u };
+    for (UINT fmt = 0u; fmt <= 192u; fmt++) {
+        UINT sup = 0u;
+        tritonCheckFormatSupport(hTmp, (DXGI_FORMAT)fmt, &sup);
+        for (UINT si = 0u; si < (UINT)ARRAY_SIZE(kSampleCounts); si++) {
+            UINT q = 0u;
+            tritonCheckMultisampleQualityLevels(hTmp, (DXGI_FORMAT)fmt, kSampleCounts[si], &q);
+        }
+    }
+    hr = S_OK;
+
+out:
+    if (pDev3) ID3D11Device3_Release(pDev3);
+    if (pDev1) ID3D11Device1_Release(pDev1);
+    if (raw_ctx) ID3D11DeviceContext_Release(raw_ctx);
+    if (raw_dev) ID3D11Device_Release(raw_dev);
+    if (dxvk_adapter) IDXGIAdapter_Release(dxvk_adapter);
+    if (vk_inst && vk_DestroyInstance) vk_DestroyInstance(vk_inst, NULL);
+    free(tmp);
+    InterlockedExchange(&s_warm_state, SUCCEEDED(hr) ? 2 : 0);
+    return hr;
+}
+
+static void a740_fill_wsi_shell_device_funcs(D3D10DDIARG_CREATEDEVICE *pArgs) {
+    D3D11DDI_DEVICEFUNCS *p = pArgs->p11DeviceFuncs;
+    p->pfnCalcPrivateResourceSize       = a740_calc_resource_size;
+    p->pfnCalcPrivateOpenedResourceSize = a740_calc_opened_resource_size;
+    p->pfnCreateResource                = a740_create_resource;
+    p->pfnOpenResource                  = a740_open_resource;
+    p->pfnDestroyResource               = a740_destroy_resource;
+    p->pfnCheckFormatSupport            = a740_check_format_support;
+    p->pfnDestroyDevice                 = a740_destroy_device;
+    p->pfnFlush                         = a740_wsi_flush;
+
+    p->pfnCalcPrivateBlendStateSize        = a740_wsi_calc_blend_10;
+    p->pfnCreateBlendState                 = a740_wsi_create_blend_10;
+    p->pfnDestroyBlendState                = a740_wsi_destroy_blend;
+    p->pfnSetBlendState                    = a740_wsi_set_blend;
+    p->pfnCalcPrivateDepthStencilStateSize = a740_wsi_calc_dss;
+    p->pfnCreateDepthStencilState          = a740_wsi_create_dss;
+    p->pfnDestroyDepthStencilState         = a740_wsi_destroy_dss;
+    p->pfnSetDepthStencilState             = a740_wsi_set_dss;
+    p->pfnCalcPrivateRasterizerStateSize   = a740_wsi_calc_rs_10;
+    p->pfnCreateRasterizerState            = a740_wsi_create_rs_10;
+    p->pfnDestroyRasterizerState           = a740_wsi_destroy_rs;
+    p->pfnSetRasterizerState               = a740_wsi_set_rs;
+    p->pfnCalcPrivateSamplerSize           = a740_wsi_calc_sampler;
+    p->pfnCreateSampler                    = a740_wsi_create_sampler;
+    p->pfnDestroySampler                   = a740_wsi_destroy_sampler;
+    p->pfnVsSetSamplers                    = a740_wsi_set_samplers;
+    p->pfnPsSetSamplers                    = a740_wsi_set_samplers;
+    p->pfnGsSetSamplers                    = a740_wsi_set_samplers;
+    p->pfnHsSetSamplers                    = a740_wsi_set_samplers;
+    p->pfnDsSetSamplers                    = a740_wsi_set_samplers;
+    p->pfnCsSetSamplers                    = a740_wsi_set_samplers;
+    p->pfnVsSetShaderResources             = a740_wsi_set_srvs;
+    p->pfnPsSetShaderResources             = a740_wsi_set_srvs;
+    p->pfnGsSetShaderResources             = a740_wsi_set_srvs;
+    p->pfnHsSetShaderResources             = a740_wsi_set_srvs;
+    p->pfnDsSetShaderResources             = a740_wsi_set_srvs;
+    p->pfnCsSetShaderResources             = a740_wsi_set_srvs;
+    p->pfnVsSetConstantBuffers             = a740_wsi_set_cbs_10;
+    p->pfnPsSetConstantBuffers             = a740_wsi_set_cbs_10;
+    p->pfnGsSetConstantBuffers             = a740_wsi_set_cbs_10;
+    p->pfnHsSetConstantBuffers             = a740_wsi_set_cbs_10;
+    p->pfnDsSetConstantBuffers             = a740_wsi_set_cbs_10;
+    p->pfnCsSetConstantBuffers             = a740_wsi_set_cbs_10;
+    p->pfnVsSetShader                      = a740_wsi_set_shader;
+    p->pfnPsSetShader                      = a740_wsi_set_shader;
+    p->pfnGsSetShader                      = a740_wsi_set_shader;
+    p->pfnHsSetShader                      = a740_wsi_set_shader;
+    p->pfnDsSetShader                      = a740_wsi_set_shader;
+    p->pfnCsSetShader                      = a740_wsi_set_shader;
+    p->pfnSetRenderTargets                 = a740_wsi_set_rts;
+    p->pfnCsSetUnorderedAccessViews        = a740_wsi_set_uavs;
+    p->pfnSetViewports                     = a740_wsi_set_viewports;
+    p->pfnSetScissorRects                  = a740_wsi_set_scissors;
+    p->pfnIaSetTopology                    = a740_wsi_set_topology;
+    p->pfnIaSetInputLayout                 = a740_wsi_set_layout;
+    p->pfnIaSetVertexBuffers               = a740_wsi_set_vbs;
+    p->pfnIaSetIndexBuffer                 = a740_wsi_set_ib;
+    p->pfnSoSetTargets                     = a740_wsi_set_so;
+    p->pfnSetPredication                   = a740_wsi_set_pred;
+    p->pfnCalcPrivateQuerySize             = a740_wsi_calc_query;
+    p->pfnCreateQuery                      = a740_wsi_create_query;
+    p->pfnDestroyQuery                     = a740_wsi_destroy_query;
+    p->pfnQueryBegin                       = a740_wsi_query_begin_end;
+    p->pfnQueryEnd                         = a740_wsi_query_begin_end;
+    p->pfnQueryGetData                     = a740_wsi_query_get_data;
+    p->pfnClearRenderTargetView            = a740_wsi_clear_rtv;
+    p->pfnClearDepthStencilView            = a740_wsi_clear_dsv;
+    p->pfnResourceCopy                     = a740_wsi_res_copy;
+    p->pfnResourceCopyRegion               = a740_wsi_res_copy_region;
+
+    if (pArgs->Interface != D3D11_0_DDI_INTERFACE_VERSION) {
+        D3D11_1DDI_DEVICEFUNCS *p11_1 = pArgs->p11_1DeviceFuncs;
+        p11_1->pfnFlush                      = a740_wsi_flush11_1;
+        p11_1->pfnCalcPrivateBlendStateSize  = a740_wsi_calc_blend;
+        p11_1->pfnCreateBlendState           = a740_wsi_create_blend;
+        p11_1->pfnCalcPrivateRasterizerStateSize = a740_wsi_calc_rs;
+        p11_1->pfnCreateRasterizerState      = a740_wsi_create_rs;
+        p11_1->pfnVsSetConstantBuffers       = a740_wsi_set_cbs_11_1;
+        p11_1->pfnPsSetConstantBuffers       = a740_wsi_set_cbs_11_1;
+        p11_1->pfnGsSetConstantBuffers       = a740_wsi_set_cbs_11_1;
+        p11_1->pfnHsSetConstantBuffers       = a740_wsi_set_cbs_11_1;
+        p11_1->pfnDsSetConstantBuffers       = a740_wsi_set_cbs_11_1;
+        p11_1->pfnCsSetConstantBuffers       = a740_wsi_set_cbs_11_1;
+        p11_1->pfnDiscard                    = a740_wsi_discard;
+        p11_1->pfnCheckDirectFlipSupport     = a740_check_direct_flip_support;
+        p11_1->pfnClearView                  = a740_wsi_clear_view;
+        p11_1->pfnResourceCopyRegion         = a740_wsi_res_copy_region_11_1;
+    }
+    if (pArgs->Interface == D3DWDDM2_0_DDI_INTERFACE_VERSION ||
+        pArgs->Interface == D3DWDDM2_1_DDI_INTERFACE_VERSION ||
+        pArgs->Interface == D3DWDDM2_2_DDI_INTERFACE_VERSION ||
+        pArgs->Interface == D3DWDDM2_3_DDI_INTERFACE_VERSION) {
+        D3DWDDM2_0DDI_DEVICEFUNCS *p20 = pArgs->pWDDM2_0DeviceFuncs;
+        p20->pfnFlush                        = a740_wsi_flush_wddm2_0;
+        p20->pfnCalcPrivateRasterizerStateSize = a740_wsi_calc_rs_2_0;
+        p20->pfnCreateRasterizerState        = a740_wsi_create_rs_2_0;
+        p20->pfnCalcPrivateQuerySize         = a740_wsi_calc_query_2_0;
+        p20->pfnCreateQuery                  = a740_wsi_create_query_2_0;
+    }
+    if (pArgs->Interface == D3DWDDM2_1_DDI_INTERFACE_VERSION ||
+        pArgs->Interface == D3DWDDM2_2_DDI_INTERFACE_VERSION ||
+        pArgs->Interface == D3DWDDM2_3_DDI_INTERFACE_VERSION) {
+        D3DWDDM2_1DDI_DEVICEFUNCS *p21 = pArgs->pWDDM2_1DeviceFuncs;
+        p21->pfnAcquireResource = (PFND3DWDDM2_1DDI_SYNC_TOKEN)a740_wsi_sync_token;
+        p21->pfnReleaseResource = (PFND3DWDDM2_1DDI_SYNC_TOKEN)a740_wsi_sync_token;
+    }
+}
+
 VOID APIENTRY a740_destroy_device(D3D10DDI_HDEVICE hDevice) {
     A740D11Device *device = (A740D11Device *)hDevice.pDrvPrivate;
     if (!device)
@@ -404,6 +756,40 @@ HRESULT APIENTRY a740_create_device(
     if (device->dxgi_callbacks)
         device->base.pfnPresentCb = device->dxgi_callbacks->pfnPresentCb;
 
+    HRESULT hr = E_FAIL;
+
+    A740WsiShellHook *wsi_shell = a740_get_tls_wsi_shell();
+    if (a740_d11_wsi_shell_valid(wsi_shell)) {
+        hr = a740_wsi_warm_format_cache_once();
+        if (FAILED(hr)) {
+            A740_ERR("CreateDevice(WSI shell): format cache warm failed: 0x%08lx", (unsigned long)hr);
+            goto fail;
+        }
+        device->wsi_shell_mode = TRUE;
+        device->wsi_shell      = wsi_shell;
+        switch (D3D11DDI_EXTRACT_3DPIPELINELEVEL_FROM_FLAGS(pArgs->Flags)) {
+            case D3D11DDI_3DPIPELINELEVEL_10_0:   device->base.FeatureLevel = D3D_FEATURE_LEVEL_10_0; break;
+            case D3D11DDI_3DPIPELINELEVEL_10_1:   device->base.FeatureLevel = D3D_FEATURE_LEVEL_10_1; break;
+            case D3D11DDI_3DPIPELINELEVEL_11_0:   device->base.FeatureLevel = D3D_FEATURE_LEVEL_11_0; break;
+            case D3D11_1DDI_3DPIPELINELEVEL_11_1: device->base.FeatureLevel = D3D_FEATURE_LEVEL_11_1; break;
+            default:                              device->base.FeatureLevel = D3D_FEATURE_LEVEL_11_0; break;
+        }
+        switch (pArgs->Interface) {
+            case D3D11_0_DDI_INTERFACE_VERSION:   tritonFillD3D11DeviceFuncs(pArgs->p11DeviceFuncs); break;
+            case D3D11_1_DDI_INTERFACE_VERSION:   tritonFillD3D11_1DeviceFuncs(pArgs->p11_1DeviceFuncs); break;
+            case D3DWDDM1_3_DDI_INTERFACE_VERSION: tritonFillWDDM1_3DeviceFuncs(pArgs->pWDDM1_3DeviceFuncs); break;
+            case D3DWDDM2_0_DDI_INTERFACE_VERSION: tritonFillWDDM2_0DeviceFuncs(pArgs->pWDDM2_0DeviceFuncs); break;
+            case D3DWDDM2_1_DDI_INTERFACE_VERSION: tritonFillWDDM2_1DeviceFuncs(pArgs->pWDDM2_1DeviceFuncs); break;
+            case D3DWDDM2_2_DDI_INTERFACE_VERSION:
+            case D3DWDDM2_3_DDI_INTERFACE_VERSION: tritonFillWDDM2_2DeviceFuncs(pArgs->pWDDM2_2DeviceFuncs); break;
+            default:
+                hr = E_INVALIDARG;
+                goto fail;
+        }
+        a740_fill_wsi_shell_device_funcs(pArgs);
+        goto wire_dxgi;
+    }
+
     PFN_vkGetInstanceProcAddr gipa = a740_vk_get_shim_gipa();
     if (!gipa) {
         A740_ERR("CreateDevice: failed to load Turnip ICD");
@@ -452,7 +838,7 @@ HRESULT APIENTRY a740_create_device(
     };
 
     IDXGIFactory4 *factory = NULL;
-    HRESULT hr = DXVK_CreateDXGIFactory(&dxvk_inst_info, &IID_IDXGIFactory4, (void **)&factory);
+    hr = DXVK_CreateDXGIFactory(&dxvk_inst_info, &IID_IDXGIFactory4, (void **)&factory);
     if (FAILED(hr) || !factory) {
         A740_ERR("CreateDevice: DXVK_CreateDXGIFactory failed: 0x%08lx", (unsigned long)hr);
         goto fail;
@@ -632,6 +1018,7 @@ HRESULT APIENTRY a740_create_device(
     } else {
         pArgs->p11_1DeviceFuncs->pfnResourceCopyRegion      = a740_resource_copy_region_11_1;
         pArgs->p11_1DeviceFuncs->pfnClearView               = a740_clear_view;
+        pArgs->p11_1DeviceFuncs->pfnCheckDirectFlipSupport  = a740_check_direct_flip_support;
     }
 
     /* Wire D3D11.1 / WDDM 2.0 / WDDM 2.1 Video SubObject (GPU VideoProcessor + opt-in Iris DXVA) */
@@ -639,6 +1026,7 @@ HRESULT APIENTRY a740_create_device(
         *pArgs->ppfnRetrieveSubObject = a740_d11_retrieve_sub_object;
     }
 
+wire_dxgi:
     /* Wire DXGI 1.0..1.5 DDI callbacks (including Present1 + MPO so zero slots remain NULL) */
     const char *dxgi_tier = "none";
     if (IS_DXGI1_5_BASE_FUNCTIONS(pArgs->Interface, pArgs->Version) &&
@@ -759,7 +1147,8 @@ HRESULT APIENTRY a740_create_device(
     InitializeCriticalSection(&device->retire_lock);
     device->retire_lock_init = TRUE;
 
-    A740_INFO("CreateDevice: Adreno 740 Pure-DXVK ready (if=0x%x ver=0x%x dxgi=%s presCb=%p FL=0x%x video=%d)",
+    A740_INFO("CreateDevice: Adreno 740 %s ready (if=0x%x ver=0x%x dxgi=%s presCb=%p FL=0x%x video=%d)",
+              device->wsi_shell_mode ? "Zero-Copy WSI Shell" : "Pure-DXVK",
               pArgs->Interface, pArgs->Version, dxgi_tier, (void *)device->base.pfnPresentCb,
               (unsigned)device->base.FeatureLevel, (device->pVideoDev && device->pVideoCtx) ? 1 : 0);
     return S_OK;

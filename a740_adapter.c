@@ -99,6 +99,39 @@ void triton_log_raw(const char *line) {
     a740_d11_log_raw(line);
 }
 
+static volatile LONG g_wsi_shell_tls_state = 0; /* 0=uninit, 1=initing, 2=ready */
+static DWORD         g_wsi_shell_tls_slot  = TLS_OUT_OF_INDEXES;
+
+static DWORD a740_ensure_wsi_shell_tls(void) {
+    LONG st = InterlockedCompareExchange(&g_wsi_shell_tls_state, 0, 0);
+    if (st == 2)
+        return g_wsi_shell_tls_slot;
+    if (InterlockedCompareExchange(&g_wsi_shell_tls_state, 1, 0) == 0) {
+        g_wsi_shell_tls_slot = TlsAlloc();
+        InterlockedExchange(&g_wsi_shell_tls_state, 2);
+    } else {
+        while (InterlockedCompareExchange(&g_wsi_shell_tls_state, 2, 2) != 2)
+            SwitchToThread();
+    }
+    return g_wsi_shell_tls_slot;
+}
+
+__attribute__((visibility("default"))) void __cdecl
+A740D11SetWsiShell(A740WsiShellHook *hook) {
+    DWORD slot = a740_ensure_wsi_shell_tls();
+    if (slot != TLS_OUT_OF_INDEXES)
+        TlsSetValue(slot, hook);
+}
+
+A740WsiShellHook *a740_get_tls_wsi_shell(void) {
+    if (InterlockedCompareExchange(&g_wsi_shell_tls_state, 0, 0) != 2)
+        return NULL;
+    DWORD slot = g_wsi_shell_tls_slot;
+    if (slot == TLS_OUT_OF_INDEXES)
+        return NULL;
+    return (A740WsiShellHook *)TlsGetValue(slot);
+}
+
 static HRESULT APIENTRY a740_close_adapter(D3D10DDI_HADAPTER hAdapter) {
     free(hAdapter.pDrvPrivate);
     return S_OK;

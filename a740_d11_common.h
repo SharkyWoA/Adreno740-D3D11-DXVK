@@ -114,6 +114,10 @@ typedef struct A740D11Device {
     /* WDDM 2.0+ paging queue sync object for MakeResident E_PENDING waits */
     D3DKMT_HANDLE            hPagingSyncObj;
 
+    /* Turnip Vulkan WSI zero-copy Present-Only shell mode (zero DXVK, zero 2nd Turnip ASID) */
+    BOOL                     wsi_shell_mode;
+    A740WsiShellHook        *wsi_shell;
+
     /* Pinned Turnip Vulkan handles shared with DXVK */
     VkInstance               vk_inst;
     VkPhysicalDevice         vk_phys;
@@ -130,18 +134,26 @@ typedef struct A740D11Resource {
     VkDeviceMemory  vk_memory;
     VkImage         vk_image;
     uint32_t        gem_bo;
+    uint32_t        wsi_slot;
     BOOL            needs_scanout_wait;
     BOOL            owns_km_alloc;
     BOOL            is_optimal_shared;
     BOOL            is_resident;
 } A740D11Resource;
 
+/* Turnip Vulkan WSI Present-Only shell TLS registration (exported undecorated __cdecl) */
+void __cdecl A740D11SetWsiShell(A740WsiShellHook *hook);
+A740WsiShellHook *a740_get_tls_wsi_shell(void);
+
 /* Adapter / Device entrypoints */
 void    APIENTRY tritonCheckFormatSupport(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format, UINT *pOut);
+void    APIENTRY tritonCheckMultisampleQualityLevels(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format, UINT SampleCount, UINT *pNumQualityLevels);
+void    APIENTRY tritonCheckMultisampleQualityLevels_1_3(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format, UINT SampleCount, UINT Flags, UINT *pNumQualityLevels);
 SIZE_T  APIENTRY a740_calc_device_size(D3D10DDI_HADAPTER hAdapter, const D3D10DDIARG_CALCPRIVATEDEVICESIZE *pArgs);
 HRESULT APIENTRY a740_create_device(D3D10DDI_HADAPTER hAdapter, D3D10DDIARG_CREATEDEVICE *pArgs);
 VOID    APIENTRY a740_destroy_device(D3D10DDI_HDEVICE hDevice);
 VOID    APIENTRY a740_check_format_support(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format, UINT *pOut);
+VOID    APIENTRY a740_check_direct_flip_support(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE hRes, D3D10DDI_HRESOURCE hRes2, UINT flags, BOOL *pSupported);
 
 /* WDDM 2.0+ explicit residency helpers */
 HRESULT a740_make_resident(A740D11Device *device, D3DKMT_HANDLE hAlloc);

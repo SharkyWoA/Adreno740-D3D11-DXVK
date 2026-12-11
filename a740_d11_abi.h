@@ -651,6 +651,64 @@ static inline size_t a740_d11_pack_planar_yuv(
     return need;
 }
 
+/* =========================================================================
+ * Turnip Vulkan WSI Zero-Copy Present-Only Shell Contract
+ *
+ * Allows vulkan_freedreno.dll to attach a Win11 DXGI FLIP_DISCARD swapchain
+ * directly to its own Turnip-allocated scanout BOs without spinning up a
+ * persistent DXVK device / second Turnip ASID, without extra shared_tex RAM,
+ * and without per-frame CopyResource blits.
+ * ========================================================================= */
+#define A740_WSI_SHELL_MAGIC       0xA7405753u  /* 'A740WS' */
+#define A740_WSI_SHELL_VERSION     1u
+#define A740_WSI_SHELL_MAX_BUFFERS 16u
+
+typedef struct A740WsiShellHook {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t struct_size;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pitch;
+    uint32_t size;
+    uint32_t bo_offset;
+    uint32_t bo_count;
+    uint32_t alloc_cursor;
+    volatile int32_t current_slot;
+    uint32_t gem_bo[A740_WSI_SHELL_MAX_BUFFERS];
+} A740WsiShellHook;
+
+static inline bool a740_d11_wsi_shell_valid(const A740WsiShellHook *h) {
+    return h != NULL &&
+           h->magic == A740_WSI_SHELL_MAGIC &&
+           h->version == A740_WSI_SHELL_VERSION &&
+           h->struct_size >= (uint32_t)sizeof(A740WsiShellHook) &&
+           h->bo_count >= 2u &&
+           h->bo_count <= A740_WSI_SHELL_MAX_BUFFERS &&
+           h->width > 0u && h->height > 0u &&
+           h->pitch > 0u && h->size > 0u;
+}
+
+static inline bool a740_d11_wsi_shell_pop_bo(
+    A740WsiShellHook *h, uint32_t req_w, uint32_t req_h,
+    uint32_t *out_slot, uint32_t *out_bo)
+{
+    if (!a740_d11_wsi_shell_valid(h) || !out_slot || !out_bo)
+        return false;
+    if (req_w != h->width || req_h != h->height)
+        return false;
+    uint32_t slot = h->alloc_cursor;
+    if (slot >= h->bo_count || slot >= A740_WSI_SHELL_MAX_BUFFERS)
+        return false;
+    uint32_t bo = h->gem_bo[slot];
+    if (bo == 0u)
+        return false;
+    h->alloc_cursor = slot + 1u;
+    *out_slot = slot;
+    *out_bo = bo;
+    return true;
+}
+
 #ifdef __cplusplus
 }
 #endif

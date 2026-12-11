@@ -698,6 +698,74 @@ static void test_uma_budget_pressure_policy(void) {
     g_tests_run++;
 }
 
+static void test_wsi_zero_copy_shell_contract(void) {
+    A740WsiShellHook h;
+    memset(&h, 0, sizeof(h));
+    CHECK(!a740_d11_wsi_shell_valid(NULL));
+    CHECK(!a740_d11_wsi_shell_valid(&h));
+
+    h.magic       = A740_WSI_SHELL_MAGIC;
+    h.version     = A740_WSI_SHELL_VERSION;
+    h.struct_size = (uint32_t)sizeof(h);
+    h.width       = 3048u;
+    h.height      = 2032u;
+    h.pitch       = 12288u;
+    h.size        = 12288u * 2032u;
+    h.bo_offset   = 0u;
+    h.bo_count    = 4u;
+    h.gem_bo[0]   = 101u;
+    h.gem_bo[1]   = 102u;
+    h.gem_bo[2]   = 103u;
+    h.gem_bo[3]   = 104u;
+    CHECK(a740_d11_wsi_shell_valid(&h));
+
+    /* Reject bad version, bad struct_size, bad buffer count */
+    h.version = 99u;
+    CHECK(!a740_d11_wsi_shell_valid(&h));
+    h.version = A740_WSI_SHELL_VERSION;
+    h.struct_size = (uint32_t)sizeof(h) - 4u;
+    CHECK(!a740_d11_wsi_shell_valid(&h));
+    h.struct_size = (uint32_t)sizeof(h);
+    h.bo_count = 1u;
+    CHECK(!a740_d11_wsi_shell_valid(&h));
+    h.bo_count = A740_WSI_SHELL_MAX_BUFFERS + 1u;
+    CHECK(!a740_d11_wsi_shell_valid(&h));
+    h.bo_count = 4u;
+
+    /* Dimension mismatch must reject without advancing cursor */
+    uint32_t slot = 99u, bo = 0u;
+    CHECK(!a740_d11_wsi_shell_pop_bo(&h, 1920u, 1080u, &slot, &bo));
+    CHECK(h.alloc_cursor == 0u);
+
+    /* Sequential pop of all 4 backbuffer BOs */
+    for (uint32_t i = 0u; i < 4u; i++) {
+        CHECK(a740_d11_wsi_shell_pop_bo(&h, 3048u, 2032u, &slot, &bo));
+        CHECK(slot == i);
+        CHECK(bo == 101u + i);
+    }
+    /* 5th pop must fail cleanly */
+    CHECK(!a740_d11_wsi_shell_pop_bo(&h, 3048u, 2032u, &slot, &bo));
+    CHECK(h.alloc_cursor == 4u);
+
+    /* ResizeBuffers reset: swap to 3 new BOs at 1920x1080 */
+    h.width        = 1920u;
+    h.height       = 1080u;
+    h.pitch        = 7680u;
+    h.size         = 7680u * 1080u;
+    h.bo_count     = 3u;
+    h.alloc_cursor = 0u;
+    h.current_slot = 0;
+    h.gem_bo[0]    = 201u;
+    h.gem_bo[1]    = 202u;
+    h.gem_bo[2]    = 203u;
+    for (uint32_t i = 0u; i < 3u; i++) {
+        CHECK(a740_d11_wsi_shell_pop_bo(&h, 1920u, 1080u, &slot, &bo));
+        CHECK(slot == i && bo == 201u + i);
+    }
+    CHECK(!a740_d11_wsi_shell_pop_bo(&h, 1920u, 1080u, &slot, &bo));
+    g_tests_run++;
+}
+
 int main(void) {
     test_kmd_alloc_abi_and_codec_enum_alignment();
     test_optimal_shared_tiling_and_storage_bit();
@@ -709,6 +777,7 @@ int main(void) {
     test_deferred_retirement_queue();
     test_so_alias_shader_cache_and_decl_translation();
     test_uma_budget_pressure_policy();
+    test_wsi_zero_copy_shell_contract();
     printf("[PASS] test_d3d11_dxvk_host: ALL %d test groups passed (ASan+UBSan clean)!\n", g_tests_run);
     return 0;
 }

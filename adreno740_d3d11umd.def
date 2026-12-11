@@ -1,3 +1,4 @@
 LIBRARY adreno740_d3d11umd.dll
 EXPORTS
     OpenAdapter10_2
+    A740D11SetWsiShell

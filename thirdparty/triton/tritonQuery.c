@@ -305,6 +305,8 @@ static BOOL tritonMsaaBlacklisted(DXGI_FORMAT Format)
 static UINT tritonNativeMsaaQuality(PTRITON_DEVICE pD, DXGI_FORMAT Format,
                                     UINT SampleCount)
 {
+    if (!pD || !pD->pDev1)
+        return 0;
     UINT support = 0;
     UINT quality = 0;
     if (FAILED(ID3D11Device1_CheckFormatSupport(pD->pDev1, Format, &support)) ||
@@ -323,6 +325,8 @@ static UINT tritonNativeMsaaQuality(PTRITON_DEVICE pD, DXGI_FORMAT Format,
  * stays at zero. */
 static BOOL tritonHostRenderTargetable(PTRITON_DEVICE pD, DXGI_FORMAT Format)
 {
+    if (!pD || !pD->pDev1)
+        return FALSE;
     UINT support = 0;
     if (FAILED(ID3D11Device1_CheckFormatSupport(pD->pDev1, Format, &support)))
         return FALSE;
@@ -468,6 +472,8 @@ tritonCheckFormatSupport(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format, UINT *pOu
         const UINT e = (UINT)s_fmtCache[Format];
         if (e & TRITON_CACHE_VALID) { *pOut = e & ~TRITON_CACHE_VALID; return; }
     }
+    if (!pD->pDev1)
+        return;
     UINT s1 = 0;
     HRESULT cfsHr = ID3D11Device1_CheckFormatSupport(pD->pDev1, Format, &s1);
     if (FAILED(cfsHr) && cfsHr != E_FAIL) {
