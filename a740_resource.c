@@ -1169,6 +1169,9 @@ VOID APIENTRY a740_destroy_resource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE
     if (!device || !resource)
         return;
 
+    if (device->av1_decoder_count > 0u)
+        a740_video_flush_av1_for_resource(device, resource, 0u, 0xFFFFFFFFu);
+
     bool has_external_vk = (resource->vk_image != VK_NULL_HANDLE || resource->vk_memory != VK_NULL_HANDLE);
 
     if (resource->base.pResource) {

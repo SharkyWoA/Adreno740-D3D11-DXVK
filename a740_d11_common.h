@@ -118,6 +118,10 @@ typedef struct A740D11Device {
     BOOL                     wsi_shell_mode;
     A740WsiShellHook        *wsi_shell;
 
+    /* Active DXVA AV1 decoders on this device (for 1-frame deferred exact refresh_frame_flags flush) */
+    void                    *av1_decoders[8];
+    UINT                     av1_decoder_count;
+
     /* Pinned Turnip Vulkan handles shared with DXVK */
     VkInstance               vk_inst;
     VkPhysicalDevice         vk_phys;
@@ -154,6 +158,10 @@ HRESULT APIENTRY a740_create_device(D3D10DDI_HADAPTER hAdapter, D3D10DDIARG_CREA
 VOID    APIENTRY a740_destroy_device(D3D10DDI_HDEVICE hDevice);
 VOID    APIENTRY a740_check_format_support(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format, UINT *pOut);
 VOID    APIENTRY a740_check_direct_flip_support(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE hRes, D3D10DDI_HRESOURCE hRes2, UINT flags, BOOL *pSupported);
+
+/* Video SubObject + AV1 deferred flush helpers */
+void a740_video_flush_av1_for_resource(
+    A740D11Device *dev, const A740D11Resource *res, UINT first_slice, UINT slice_count);
 
 /* WDDM 2.0+ explicit residency helpers */
 HRESULT a740_make_resident(A740D11Device *device, D3DKMT_HANDLE hAlloc);

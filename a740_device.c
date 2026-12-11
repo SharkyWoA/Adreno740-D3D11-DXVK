@@ -92,8 +92,12 @@ static BOOL APIENTRY a740_flush_wddm2_0(D3D10DDI_HDEVICE hDevice, UINT ContextTy
 }
 
 static VOID APIENTRY a740_release_resource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hRes, HANDLE hSync) {
-    (void)hRes; (void)hSync;
+    (void)hSync;
     A740D11Device *device = (A740D11Device *)hDevice.pDrvPrivate;
+    if (device && device->av1_decoder_count > 0u && hRes.pDrvPrivate) {
+        a740_video_flush_av1_for_resource(
+            device, (const A740D11Resource *)hRes.pDrvPrivate, 0u, 0u);
+    }
     if (device && device->base.pDev1) {
         if (FAILED(ID3D11Device1_GetDeviceRemovedReason(device->base.pDev1))) {
             device->base.presentFenceDisabled = TRUE;
@@ -604,6 +608,10 @@ extern void APIENTRY tritonResourceCopyRegion(
 extern void APIENTRY tritonResourceCopyRegion_11_1(
     D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT, UINT, UINT, UINT,
     D3D10DDI_HRESOURCE, UINT, const D3D10_DDI_BOX *, UINT);
+extern void APIENTRY tritonPsSetShaderResources(
+    D3D10DDI_HDEVICE, UINT, UINT, const D3D10DDI_HSHADERRESOURCEVIEW *);
+extern void APIENTRY tritonCsSetShaderResources(
+    D3D10DDI_HDEVICE, UINT, UINT, const D3D10DDI_HSHADERRESOURCEVIEW *);
 
 static inline void a740_consume_scanout_wait(A740D11Device *dev, A740D11Resource *res) {
     if (dev && res && res->needs_scanout_wait) {
@@ -666,13 +674,66 @@ static void APIENTRY a740_clear_view(
     tritonClearView(hDevice, HandleType, hView, Color, pRect, NumRects);
 }
 
+static void a740_flush_av1_srvs(
+    A740D11Device *dev, UINT NumViews, const D3D10DDI_HSHADERRESOURCEVIEW *phSRVs)
+{
+    if (!dev || dev->av1_decoder_count == 0u || !phSRVs)
+        return;
+    for (UINT i = 0u; i < NumViews; i++) {
+        PTRITON_SRVIEW v = (PTRITON_SRVIEW)phSRVs[i].pDrvPrivate;
+        if (!v || !v->pResource)
+            continue;
+        A740D11Resource *res = (A740D11Resource *)v->pResource;
+        /* Only query SRV desc when binding a video/planar texture (avoid GetDesc on every game SRV) */
+        if (res->base.Format != DXGI_FORMAT_NV12 && res->base.Format != DXGI_FORMAT_P010 &&
+            res->base.Format != DXGI_FORMAT_420_OPAQUE)
+            continue;
+        UINT first_slice = 0u;
+        UINT slice_count = 1u;
+        if (v->pSRV) {
+            D3D11_SHADER_RESOURCE_VIEW_DESC d;
+            memset(&d, 0, sizeof(d));
+            ID3D11ShaderResourceView_GetDesc(v->pSRV, &d);
+            if (d.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DARRAY) {
+                first_slice = d.Texture2DArray.FirstArraySlice;
+                slice_count = d.Texture2DArray.ArraySize ? d.Texture2DArray.ArraySize : 1u;
+            }
+        }
+        a740_video_flush_av1_for_resource(dev, res, first_slice, slice_count);
+    }
+}
+
+static void APIENTRY a740_ps_set_shader_resources(
+    D3D10DDI_HDEVICE hDevice, UINT Offset, UINT NumViews,
+    const D3D10DDI_HSHADERRESOURCEVIEW *phSRVs)
+{
+    A740D11Device *dev = (A740D11Device *)hDevice.pDrvPrivate;
+    if (dev && dev->av1_decoder_count > 0u)
+        a740_flush_av1_srvs(dev, NumViews, phSRVs);
+    tritonPsSetShaderResources(hDevice, Offset, NumViews, phSRVs);
+}
+
+static void APIENTRY a740_cs_set_shader_resources(
+    D3D10DDI_HDEVICE hDevice, UINT Offset, UINT NumViews,
+    const D3D10DDI_HSHADERRESOURCEVIEW *phSRVs)
+{
+    A740D11Device *dev = (A740D11Device *)hDevice.pDrvPrivate;
+    if (dev && dev->av1_decoder_count > 0u)
+        a740_flush_av1_srvs(dev, NumViews, phSRVs);
+    tritonCsSetShaderResources(hDevice, Offset, NumViews, phSRVs);
+}
+
 static void APIENTRY a740_resource_copy(
     D3D10DDI_HDEVICE hDevice,
     D3D10DDI_HRESOURCE hDstResource,
     D3D10DDI_HRESOURCE hSrcResource)
 {
-    a740_consume_scanout_wait((A740D11Device *)hDevice.pDrvPrivate,
-                              (A740D11Resource *)hDstResource.pDrvPrivate);
+    A740D11Device *dev = (A740D11Device *)hDevice.pDrvPrivate;
+    if (dev && dev->av1_decoder_count > 0u && hSrcResource.pDrvPrivate) {
+        a740_video_flush_av1_for_resource(
+            dev, (const A740D11Resource *)hSrcResource.pDrvPrivate, 0u, 0u);
+    }
+    a740_consume_scanout_wait(dev, (A740D11Resource *)hDstResource.pDrvPrivate);
     tritonResourceCopy(hDevice, hDstResource, hSrcResource);
 }
 
@@ -683,8 +744,13 @@ static void APIENTRY a740_resource_copy_region(
     D3D10DDI_HRESOURCE hSrcResource, UINT SrcSubresource,
     const D3D10_DDI_BOX *pSrcBox)
 {
-    a740_consume_scanout_wait((A740D11Device *)hDevice.pDrvPrivate,
-                              (A740D11Resource *)hDstResource.pDrvPrivate);
+    A740D11Device *dev = (A740D11Device *)hDevice.pDrvPrivate;
+    if (dev && dev->av1_decoder_count > 0u && hSrcResource.pDrvPrivate) {
+        const A740D11Resource *srcRes = (const A740D11Resource *)hSrcResource.pDrvPrivate;
+        UINT mips = srcRes->base.MipLevels ? srcRes->base.MipLevels : 1u;
+        a740_video_flush_av1_for_resource(dev, srcRes, SrcSubresource / mips, 1u);
+    }
+    a740_consume_scanout_wait(dev, (A740D11Resource *)hDstResource.pDrvPrivate);
     tritonResourceCopyRegion(hDevice, hDstResource, DstSubresource,
                              DstX, DstY, DstZ, hSrcResource, SrcSubresource, pSrcBox);
 }
@@ -696,8 +762,13 @@ static void APIENTRY a740_resource_copy_region_11_1(
     D3D10DDI_HRESOURCE hSrcResource, UINT SrcSubresource,
     const D3D10_DDI_BOX *pSrcBox, UINT CopyFlags)
 {
-    a740_consume_scanout_wait((A740D11Device *)hDevice.pDrvPrivate,
-                              (A740D11Resource *)hDstResource.pDrvPrivate);
+    A740D11Device *dev = (A740D11Device *)hDevice.pDrvPrivate;
+    if (dev && dev->av1_decoder_count > 0u && hSrcResource.pDrvPrivate) {
+        const A740D11Resource *srcRes = (const A740D11Resource *)hSrcResource.pDrvPrivate;
+        UINT mips = srcRes->base.MipLevels ? srcRes->base.MipLevels : 1u;
+        a740_video_flush_av1_for_resource(dev, srcRes, SrcSubresource / mips, 1u);
+    }
+    a740_consume_scanout_wait(dev, (A740D11Resource *)hDstResource.pDrvPrivate);
     tritonResourceCopyRegion_11_1(hDevice, hDstResource, DstSubresource,
                                   DstX, DstY, DstZ, hSrcResource, SrcSubresource,
                                   pSrcBox, CopyFlags);
@@ -1012,6 +1083,8 @@ HRESULT APIENTRY a740_create_device(
     pArgs->p11DeviceFuncs->pfnCheckFormatSupport            = a740_check_format_support;
     pArgs->p11DeviceFuncs->pfnSetRenderTargets              = a740_set_render_targets;
     pArgs->p11DeviceFuncs->pfnClearRenderTargetView         = a740_clear_render_target_view;
+    pArgs->p11DeviceFuncs->pfnPsSetShaderResources          = a740_ps_set_shader_resources;
+    pArgs->p11DeviceFuncs->pfnCsSetShaderResources          = a740_cs_set_shader_resources;
     pArgs->p11DeviceFuncs->pfnResourceCopy                  = a740_resource_copy;
     if (pArgs->Interface == D3D11_0_DDI_INTERFACE_VERSION) {
         pArgs->p11DeviceFuncs->pfnResourceCopyRegion        = a740_resource_copy_region;

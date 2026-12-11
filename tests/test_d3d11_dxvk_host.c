@@ -540,6 +540,50 @@ static void test_dxva_synth_vp9_and_av1(void) {
     CHECK(memcmp(av1_frame_out + flen - 7u, raw_tiles + 5u, 7u) == 0);
     /* All 8 DPB slots must now point to tex_idx=0 after KEY+show=1 */
     for (int s = 0; s < 8; s++) CHECK(av1st.slots[s].valid && av1st.slots[s].tex_idx == 0u);
+
+    /* Exact refresh_frame_flags recovery & 8-distinct-live-slot leaf B-frame protection */
+    A740DxvaPicParamsAV1 prev_pp = av1pp;
+    prev_pp.FormatAndPictureInfoFlags = (1u) | (1u << 2) | (1u << 4) | (1u << 5); /* INTER, show=1 */
+    prev_pp.CurrPicTextureIndex = 9u;
+    prev_pp.order_hint = 10u;
+    for (int s = 0; s < 8; s++) prev_pp.RefFrameMapTextureIndex[s] = (uint8_t)s;
+
+    A740DxvaPicParamsAV1 next_pp = prev_pp;
+    next_pp.CurrPicTextureIndex = 10u;
+    next_pp.order_hint = 11u;
+    /* Case 1: next_pp does NOT reference tex=9 -> exact refresh = 0x00 (leaf B-frame) */
+    CHECK(a740_dxva_av1_recover_refresh_flags(&prev_pp, &next_pp) == 0x00u);
+    /* Case 2: next_pp puts tex=9 into slots 2 and 5 -> exact refresh = 0x24 */
+    next_pp.RefFrameMapTextureIndex[2] = 9u;
+    next_pp.RefFrameMapTextureIndex[5] = 9u;
+    CHECK(a740_dxva_av1_recover_refresh_flags(&prev_pp, &next_pp) == 0x24u);
+    /* Case 3: next_pp is KEY+show=1 -> refresh=0x00 (KEY resets all slots) */
+    next_pp.FormatAndPictureInfoFlags = (0u) | (1u << 2) | (1u << 4) | (1u << 5);
+    CHECK(a740_dxva_av1_recover_refresh_flags(&prev_pp, &next_pp) == 0x00u);
+
+    /* Populate all 8 distinct live slots {0..7} via explicit_refresh_flags */
+    for (int s = 1; s < 8; s++) {
+        A740DxvaPicParamsAV1 p = prev_pp;
+        p.CurrPicTextureIndex = (uint8_t)s;
+        p.order_hint = (uint8_t)(s * 4);
+        for (int r = 0; r < 7; r++) p.frame_refs[r].Index = 0u;
+        uint8_t used_rf = 0u;
+        size_t n = a740_dxva_synth_av1_frame_ex(
+            &av1st, &p, dtiles, 2u, raw_tiles, sizeof(raw_tiles),
+            av1_frame_out, sizeof(av1_frame_out), (1 << s), &used_rf);
+        CHECK(n > 20u && used_rf == (uint8_t)(1u << s));
+    }
+    CHECK(av1st.ref_miss_count == 0u);
+    for (int s = 0; s < 8; s++) CHECK(av1st.slots[s].tex_idx == (uint8_t)s);
+
+    /* Early-flush heuristic with 8 distinct live refs MUST emit 0x00 and NEVER evict Golden (tex=0) */
+    prev_pp.CurrPicTextureIndex = 12u;
+    for (int r = 0; r < 7; r++) prev_pp.frame_refs[r].Index = (uint8_t)r;
+    uint8_t used_rf = 0xFFu;
+    size_t nleaf = a740_dxva_synth_av1_frame_ex(
+        &av1st, &prev_pp, dtiles, 2u, raw_tiles, sizeof(raw_tiles),
+        av1_frame_out, sizeof(av1_frame_out), -1, &used_rf);
+    CHECK(nleaf > 20u && used_rf == 0x00u && av1st.slots[0].tex_idx == 0u && av1st.ref_miss_count == 0u);
     g_tests_run++;
 }
 

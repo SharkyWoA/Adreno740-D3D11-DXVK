@@ -1609,7 +1609,28 @@ static inline size_t a740_av1_write_seq_hdr_obu(
     return 2u + seq_len;
 }
 
-static inline size_t a740_dxva_synth_av1_frame(
+static inline uint8_t a740_dxva_av1_recover_refresh_flags(
+    const A740DxvaPicParamsAV1 *prev_pp,
+    const A740DxvaPicParamsAV1 *next_pp)
+{
+    if (!prev_pp || !next_pp)
+        return 0u;
+    uint32_t next_ft   = next_pp->FormatAndPictureInfoFlags & 3u;
+    uint32_t next_show = (next_pp->FormatAndPictureInfoFlags >> 2) & 1u;
+    if (next_ft == 0u && next_show == 1u)
+        return 0u; /* Next frame is KEY+show=1 which resets all 8 slots anyway */
+    uint8_t prev_tex = prev_pp->CurrPicTextureIndex;
+    if (prev_tex == 0xFFu)
+        return 0u;
+    uint8_t flags = 0u;
+    for (int s = 0; s < 8; s++) {
+        if (next_pp->RefFrameMapTextureIndex[s] == prev_tex)
+            flags |= (uint8_t)(1u << s);
+    }
+    return flags;
+}
+
+static inline size_t a740_dxva_synth_av1_frame_ex(
     A740DxvaAv1State           *st,
     const A740DxvaPicParamsAV1 *pp,
     const A740DxvaTileAV1      *tiles,
@@ -1617,8 +1638,12 @@ static inline size_t a740_dxva_synth_av1_frame(
     const uint8_t              *bs,
     size_t                      bs_len,
     uint8_t                    *out,
-    size_t                      out_cap)
+    size_t                      out_cap,
+    int32_t                     explicit_refresh_flags,
+    uint8_t                    *out_used_refresh_flags)
 {
+    if (out_used_refresh_flags)
+        *out_used_refresh_flags = 0u;
     if (!st || !pp || !bs || bs_len == 0u || !out || out_cap < 64u)
         return 0u;
 
@@ -1756,10 +1781,16 @@ static inline size_t a740_dxva_synth_av1_frame(
     if (eff_primary_ref < 7u && !st->slots[iris_ref_idx[eff_primary_ref]].valid)
         eff_primary_ref = 7u;
 
-    /* Determine refresh_frame_flags (which Iris DPB slot(s) store the decoded frame) */
+    /* Determine refresh_frame_flags (which Iris DPB slot(s) store the decoded frame).
+     * When explicit_refresh_flags >= 0 (recovered exactly by diffing next_pp->RefFrameMapTextureIndex
+     * against prev_pp->CurrPicTextureIndex), Iris's 8-slot DPB stays 1:1 identical to host with 0 misses.
+     * On an early flush (explicit_refresh_flags < 0), NEVER evict a live reference slot: only write to
+     * an empty/self-overwritten/dead/duplicate slot, otherwise emit 0x00 (protecting all 8 live refs). */
     uint8_t refresh_flags = 0u;
     if (frame_type == 3u || (frame_type == 0u && emit_show_frame)) {
         refresh_flags = 0xFFu;
+    } else if (explicit_refresh_flags >= 0) {
+        refresh_flags = (uint8_t)(explicit_refresh_flags & 0xFF);
     } else if (reference_frame_update == 0u) {
         refresh_flags = 0x00u;
     } else {
@@ -1806,29 +1837,11 @@ static inline size_t a740_dxva_synth_av1_frame(
                 }
             }
         }
-        /* Priority 3: all 8 slots distinct & alive -> evict oldest past frame (preferring unreferenced) */
-        if (pick < 0) {
-            int best_unused = -1, best_any = 0;
-            int32_t best_unused_score = INT32_MAX, best_any_score = INT32_MAX;
-            for (int s = 0; s < 8; s++) {
-                int32_t dist = enable_oh
-                    ? a740_av1_get_relative_dist(order_hint_bits, (int32_t)st->slots[s].order_hint, (int32_t)pp->order_hint)
-                    : -(int32_t)(st->decode_seq - st->slots[s].last_use_seq);
-                /* Prefer evicting old past frames (most negative dist) over future altrefs (dist > 0) */
-                int32_t score = (dist > 0) ? (10000 + dist) : dist;
-                if ((used_slot_mask & (1u << s)) == 0u && score < best_unused_score) {
-                    best_unused_score = score;
-                    best_unused = s;
-                }
-                if (score < best_any_score) {
-                    best_any_score = score;
-                    best_any = s;
-                }
-            }
-            pick = (best_unused >= 0) ? best_unused : best_any;
-        }
-        refresh_flags = (uint8_t)(1u << (pick & 7));
+        /* If all 8 slots are distinct & alive, emit 0x00 (never evict a live ref on early flush!) */
+        refresh_flags = (pick >= 0) ? (uint8_t)(1u << (pick & 7)) : 0x00u;
     }
+    if (out_used_refresh_flags)
+        *out_used_refresh_flags = refresh_flags;
 
     /* =====================================================================
      * Build uncompressed_header() + byte_alignment() into fh_buf
@@ -2456,6 +2469,20 @@ static inline size_t a740_dxva_synth_av1_frame(
     }
 
     return pos;
+}
+
+static inline size_t a740_dxva_synth_av1_frame(
+    A740DxvaAv1State           *st,
+    const A740DxvaPicParamsAV1 *pp,
+    const A740DxvaTileAV1      *tiles,
+    size_t                      num_tiles,
+    const uint8_t              *bs,
+    size_t                      bs_len,
+    uint8_t                    *out,
+    size_t                      out_cap)
+{
+    return a740_dxva_synth_av1_frame_ex(
+        st, pp, tiles, num_tiles, bs, bs_len, out, out_cap, -1, NULL);
 }
 
 static inline size_t a740_dxva_synth_vp9(
