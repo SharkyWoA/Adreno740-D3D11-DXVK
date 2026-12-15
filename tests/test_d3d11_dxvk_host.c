@@ -981,6 +981,105 @@ static void test_dxva_synth_hevc_sps_rps_and_ltrp_rewrite(void) {
     g_tests_run++;
 }
 
+typedef struct MockSyncTokenEnv {
+    int   submit_calls;
+    int   zero_ctx_calls;
+    int   one_ctx_calls;
+    int   ensure_ctx_calls;
+    void *last_token;
+    void *last_ctx;
+    void *km_ctx_to_return;
+    int32_t zero_ctx_hr;
+    int32_t one_ctx_hr;
+} MockSyncTokenEnv;
+
+static int32_t mock_sync_submit(void *vctx, void *sync_token, void *broadcast_ctx) {
+    MockSyncTokenEnv *env = (MockSyncTokenEnv *)vctx;
+    env->submit_calls++;
+    env->last_token = sync_token;
+    env->last_ctx = broadcast_ctx;
+    if (broadcast_ctx == NULL) {
+        env->zero_ctx_calls++;
+        return env->zero_ctx_hr;
+    }
+    env->one_ctx_calls++;
+    return env->one_ctx_hr;
+}
+
+static void *mock_sync_ensure_ctx(void *vctx) {
+    MockSyncTokenEnv *env = (MockSyncTokenEnv *)vctx;
+    env->ensure_ctx_calls++;
+    return env->km_ctx_to_return;
+}
+
+static void test_wddm21_sync_token_dispatch(void) {
+    int dummy_tok = 0x11;
+    int dummy_ctx = 0x22;
+
+    /* 1. NULL sync token and NULL callback are safe no-ops */
+    MockSyncTokenEnv env;
+    memset(&env, 0, sizeof(env));
+    int32_t needs_ctx = 0;
+    CHECK(a740_d11_dispatch_sync_token(&env, NULL, &needs_ctx, mock_sync_submit, mock_sync_ensure_ctx) == A740_HR_OK);
+    CHECK(a740_d11_dispatch_sync_token(&env, &dummy_tok, &needs_ctx, NULL, mock_sync_ensure_ctx) == A740_HR_OK);
+    CHECK(env.submit_calls == 0 && env.ensure_ctx_calls == 0 && needs_ctx == 0);
+
+    /* 2. D3D11On12-style 0-context success skips KM context creation */
+    memset(&env, 0, sizeof(env));
+    env.km_ctx_to_return = &dummy_ctx;
+    env.zero_ctx_hr = A740_HR_OK;
+    needs_ctx = 0;
+    CHECK(a740_d11_dispatch_sync_token(&env, &dummy_tok, &needs_ctx, mock_sync_submit, mock_sync_ensure_ctx) == A740_HR_OK);
+    CHECK(env.submit_calls == 1 && env.zero_ctx_calls == 1 && env.one_ctx_calls == 0);
+    CHECK(env.ensure_ctx_calls == 0 && env.last_token == &dummy_tok && env.last_ctx == NULL);
+    CHECK(needs_ctx == 0);
+
+    /* 3. E_INVALIDARG on 0-context falls back to 1-context broadcast and latches needs_ctx */
+    memset(&env, 0, sizeof(env));
+    env.km_ctx_to_return = &dummy_ctx;
+    env.zero_ctx_hr = A740_HR_INVALIDARG;
+    env.one_ctx_hr  = A740_HR_OK;
+    needs_ctx = 0;
+    CHECK(a740_d11_dispatch_sync_token(&env, &dummy_tok, &needs_ctx, mock_sync_submit, mock_sync_ensure_ctx) == A740_HR_OK);
+    CHECK(env.submit_calls == 2 && env.zero_ctx_calls == 1 && env.one_ctx_calls == 1);
+    CHECK(env.ensure_ctx_calls == 1 && env.last_token == &dummy_tok && env.last_ctx == &dummy_ctx);
+    CHECK(needs_ctx == 1);
+
+    /* 4. Subsequent call with latched needs_ctx skips the failing 0-context probe */
+    CHECK(a740_d11_dispatch_sync_token(&env, &dummy_tok, &needs_ctx, mock_sync_submit, mock_sync_ensure_ctx) == A740_HR_OK);
+    CHECK(env.submit_calls == 3 && env.zero_ctx_calls == 1 && env.one_ctx_calls == 2);
+    CHECK(env.ensure_ctx_calls == 2 && env.last_ctx == &dummy_ctx);
+    CHECK(needs_ctx == 1);
+
+    /* 5. Non-E_INVALIDARG failure (e.g. D3DDDIERR_DEVICEREMOVED) returns immediately without retry */
+    memset(&env, 0, sizeof(env));
+    env.km_ctx_to_return = &dummy_ctx;
+    env.zero_ctx_hr = (int32_t)0x88760870u;
+    env.one_ctx_hr  = A740_HR_OK;
+    needs_ctx = 0;
+    CHECK(a740_d11_dispatch_sync_token(&env, &dummy_tok, &needs_ctx, mock_sync_submit, mock_sync_ensure_ctx) == (int32_t)0x88760870u);
+    CHECK(env.submit_calls == 1 && env.ensure_ctx_calls == 0 && needs_ctx == 0);
+
+    /* 6. Genuine invalid token (both 0-context and 1-context return E_INVALIDARG) does not latch */
+    memset(&env, 0, sizeof(env));
+    env.km_ctx_to_return = &dummy_ctx;
+    env.zero_ctx_hr = A740_HR_INVALIDARG;
+    env.one_ctx_hr  = A740_HR_INVALIDARG;
+    needs_ctx = 0;
+    CHECK(a740_d11_dispatch_sync_token(&env, &dummy_tok, &needs_ctx, mock_sync_submit, mock_sync_ensure_ctx) == A740_HR_INVALIDARG);
+    CHECK(env.submit_calls == 2 && env.ensure_ctx_calls == 1 && needs_ctx == 0);
+
+    /* 7. Missing KM context creation returns E_INVALIDARG cleanly without retry */
+    memset(&env, 0, sizeof(env));
+    env.km_ctx_to_return = NULL;
+    env.zero_ctx_hr = A740_HR_INVALIDARG;
+    needs_ctx = 0;
+    CHECK(a740_d11_dispatch_sync_token(&env, &dummy_tok, &needs_ctx, mock_sync_submit, mock_sync_ensure_ctx) == A740_HR_INVALIDARG);
+    CHECK(env.submit_calls == 1 && env.ensure_ctx_calls == 1 && needs_ctx == 0);
+
+    g_tests_run++;
+}
+
 int main(void) {
     test_kmd_alloc_abi_and_codec_enum_alignment();
     test_optimal_shared_tiling_and_storage_bit();
@@ -994,6 +1093,7 @@ int main(void) {
     test_so_alias_shader_cache_and_decl_translation();
     test_uma_budget_pressure_policy();
     test_wsi_zero_copy_shell_contract();
+    test_wddm21_sync_token_dispatch();
     printf("[PASS] test_d3d11_dxvk_host: ALL %d test groups passed (ASan+UBSan clean)!\n", g_tests_run);
     return 0;
 }

@@ -148,6 +148,10 @@ typedef struct A740D11Device {
     /* WDDM 2.0+ paging queue sync object for MakeResident E_PENDING waits */
     D3DKMT_HANDLE            hPagingSyncObj;
 
+    /* Latched to 1 if runtime rejects 0-context D3DDDICB_SYNCTOKEN with E_INVALIDARG
+     * and accepts 1-context broadcast via base.hKMContext. */
+    volatile LONG            sync_token_needs_ctx;
+
     /* Turnip Vulkan WSI zero-copy Present-Only shell mode (zero DXVK, zero 2nd Turnip ASID) */
     BOOL                     wsi_shell_mode;
     A740WsiShellHook        *wsi_shell;
@@ -210,6 +214,7 @@ VOID    APIENTRY a740_open_resource(D3D10DDI_HDEVICE hDevice, const D3D10DDIARG_
 VOID    APIENTRY a740_destroy_resource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource);
 
 /* DXGI entrypoints */
+HRESULT a740_ensure_km_context_locked(A740D11Device *device);
 void    a740_dxgi_evict_resource_cache(A740D11Device *device, ID3D11Resource *pResource, D3DKMT_HANDLE hKMAllocation);
 void    a740_dxgi_clear_blit_view_cache_locked(A740D11Device *device);
 void    a740_wait_scanout_idle(A740D11Device *device, uint32_t gem_bo, uint32_t timeout_ms);

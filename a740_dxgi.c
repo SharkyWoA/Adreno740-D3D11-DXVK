@@ -16,7 +16,7 @@
 /* =========================================================================
  * Kernel Present Context (NodeOrdinal=0, EngineAffinity=1 for MultiEngineAware KMD)
  * ========================================================================= */
-static HRESULT a740_ensure_km_context_locked(A740D11Device *device) {
+HRESULT a740_ensure_km_context_locked(A740D11Device *device) {
     if (device->base.hKMContext)
         return S_OK;
     if (!device->base.KTCallbacks.pfnCreateContextCb)

@@ -91,28 +91,130 @@ static BOOL APIENTRY a740_flush_wddm2_0(D3D10DDI_HDEVICE hDevice, UINT ContextTy
     return a740_flush11_1(hDevice, FlushFlags);
 }
 
-static VOID APIENTRY a740_release_resource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hRes, HANDLE hSync) {
-    (void)hSync;
-    A740D11Device *device = (A740D11Device *)hDevice.pDrvPrivate;
-    if (device && device->av1_decoder_count > 0u && hRes.pDrvPrivate) {
-        a740_video_flush_av1_for_resource(
-            device, (const A740D11Resource *)hRes.pDrvPrivate, 0u, 0u);
+typedef struct A740SyncTokenCallCtx {
+    A740D11Device        *device;
+    PFND3DDDI_SYNCTOKENCB cb;
+} A740SyncTokenCallCtx;
+
+static int32_t a740_sync_token_submit_cb(void *vctx, void *sync_token, void *broadcast_ctx) {
+    A740SyncTokenCallCtx *c = (A740SyncTokenCallCtx *)vctx;
+    A740D11Device *device = c->device;
+    D3DDDICB_SYNCTOKEN st;
+    memset(&st, 0, sizeof(st));
+    st.hSyncToken = (HANDLE)sync_token;
+    if (broadcast_ctx) {
+        HANDLE hCtx = (HANDLE)broadcast_ctx;
+        st.BroadcastContextCount = 1u;
+        st.BroadcastContextArray = &hCtx;
+        if (device->base.presentLockInit)
+            EnterCriticalSection(&device->base.kmCtxLock);
+        HRESULT hr = c->cb(device->base.hRTDevice.handle, &st);
+        if (device->base.presentLockInit)
+            LeaveCriticalSection(&device->base.kmCtxLock);
+        return (int32_t)hr;
     }
-    if (device && device->base.pDev1) {
+    return (int32_t)c->cb(device->base.hRTDevice.handle, &st);
+}
+
+static void *a740_sync_token_ensure_ctx_cb(void *vctx) {
+    A740SyncTokenCallCtx *c = (A740SyncTokenCallCtx *)vctx;
+    A740D11Device *device = c->device;
+    HANDLE hCtx = NULL;
+    if (device->base.presentLockInit)
+        EnterCriticalSection(&device->base.kmCtxLock);
+    if (SUCCEEDED(a740_ensure_km_context_locked(device)))
+        hCtx = device->base.hKMContext;
+    if (device->base.presentLockInit)
+        LeaveCriticalSection(&device->base.kmCtxLock);
+    return (void *)hCtx;
+}
+
+static void a740_dispatch_sync_token(
+    A740D11Device *device, HANDLE hSync, BOOL is_release, BOOL report_error)
+{
+    if (!device || !hSync)
+        return;
+
+    PFND3DDDI_SYNCTOKENCB cb = is_release
+        ? device->base.KTCallbacks.pfnReleaseResourceCb
+        : device->base.KTCallbacks.pfnAcquireResourceCb;
+    if (!cb)
+        return;
+
+    A740SyncTokenCallCtx call_ctx = {
+        .device = device,
+        .cb     = cb,
+    };
+    int32_t needs_ctx = (int32_t)InterlockedCompareExchange(
+        &device->sync_token_needs_ctx, 0, 0);
+    HRESULT hr = (HRESULT)a740_d11_dispatch_sync_token(
+        &call_ctx,
+        (void *)hSync,
+        &needs_ctx,
+        a740_sync_token_submit_cb,
+        device->base.KTCallbacks.pfnCreateContextCb ? a740_sync_token_ensure_ctx_cb : NULL);
+    if (needs_ctx != 0)
+        InterlockedExchange(&device->sync_token_needs_ctx, 1);
+
+    if (FAILED(hr)) {
+        A740_ERR("%s: sync-token callback failed hr=0x%08lx (needs_ctx=%ld)",
+                 is_release ? "ReleaseResource" : "AcquireResource",
+                 (unsigned long)hr, (long)needs_ctx);
+        if (report_error)
+            tritonSetError(&device->base, hr);
+    }
+}
+
+static VOID APIENTRY a740_acquire_resource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hRes, HANDLE hSync) {
+    (void)hRes;
+    A740D11Device *device = (A740D11Device *)hDevice.pDrvPrivate;
+    if (!device)
+        return;
+    BOOL dev_removed = FALSE;
+    if (device->base.pDev1) {
         if (FAILED(ID3D11Device1_GetDeviceRemovedReason(device->base.pDev1))) {
             device->base.presentFenceDisabled = TRUE;
             tritonSetError(&device->base, (HRESULT)0x88760870L /* D3DDDIERR_DEVICEREMOVED */);
-            return;
+            dev_removed = TRUE;
+        } else {
+            /* Flush queued DXVK commands before the acquire boundary so prior
+             * commands on this device cannot reorder across the sync token. */
+            if (FAILED(DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1)) &&
+                device->base.pCtx1) {
+                ID3D11DeviceContext1_Flush(device->base.pCtx1);
+            }
         }
-        /* Non-blocking flush into KMD RING[2] FIFO stamps Bo->LastFence without
-         * stalling the producer CPU thread on KeyedMutex release! */
-        if (FAILED(DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1)) &&
-            device->base.pCtx1) {
-            ID3D11DeviceContext1_Flush(device->base.pCtx1);
-        }
-        if (device->retired_count > 0u)
-            a740_reap_retired_vk(device, FALSE);
     }
+    a740_dispatch_sync_token(device, hSync, FALSE, !dev_removed);
+}
+
+static VOID APIENTRY a740_release_resource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hRes, HANDLE hSync) {
+    A740D11Device *device = (A740D11Device *)hDevice.pDrvPrivate;
+    if (!device)
+        return;
+    if (device->av1_decoder_count > 0u && hRes.pDrvPrivate) {
+        a740_video_flush_av1_for_resource(
+            device, (const A740D11Resource *)hRes.pDrvPrivate, 0u, 0u);
+    }
+    BOOL dev_removed = FALSE;
+    if (device->base.pDev1) {
+        if (FAILED(ID3D11Device1_GetDeviceRemovedReason(device->base.pDev1))) {
+            device->base.presentFenceDisabled = TRUE;
+            tritonSetError(&device->base, (HRESULT)0x88760870L /* D3DDDIERR_DEVICEREMOVED */);
+            dev_removed = TRUE;
+        } else {
+            /* Non-blocking flush into KMD RING[2] FIFO stamps Bo->LastFence
+             * BEFORE releasing the WDDM 2.1 sync token to the consumer, without
+             * stalling the producer CPU thread on KeyedMutex release! */
+            if (FAILED(DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1)) &&
+                device->base.pCtx1) {
+                ID3D11DeviceContext1_Flush(device->base.pCtx1);
+            }
+        }
+    }
+    a740_dispatch_sync_token(device, hSync, TRUE, !dev_removed);
+    if (!dev_removed && device->retired_count > 0u)
+        a740_reap_retired_vk(device, FALSE);
 }
 
 /* Augment triton's DXVK-queried format support with D3D11.1 video decode/VP/encode
@@ -198,7 +300,14 @@ VOID APIENTRY a740_check_direct_flip_support(
 static VOID APIENTRY a740_wsi_flush(D3D10DDI_HDEVICE h) { (void)h; }
 static BOOL APIENTRY a740_wsi_flush11_1(D3D10DDI_HDEVICE h, UINT f) { (void)h; (void)f; return TRUE; }
 static BOOL APIENTRY a740_wsi_flush_wddm2_0(D3D10DDI_HDEVICE h, UINT ct, UINT f) { (void)h; (void)ct; (void)f; return TRUE; }
-static VOID APIENTRY a740_wsi_sync_token(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE r, HANDLE s) { (void)h; (void)r; (void)s; }
+static VOID APIENTRY a740_wsi_acquire_resource(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE r, HANDLE s) {
+    (void)r;
+    a740_dispatch_sync_token((A740D11Device *)h.pDrvPrivate, s, FALSE, TRUE);
+}
+static VOID APIENTRY a740_wsi_release_resource(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE r, HANDLE s) {
+    (void)r;
+    a740_dispatch_sync_token((A740D11Device *)h.pDrvPrivate, s, TRUE, TRUE);
+}
 static SIZE_T APIENTRY a740_wsi_calc_blend_10(D3D10DDI_HDEVICE h, const D3D10_1_DDI_BLEND_DESC *d) { (void)h; (void)d; return sizeof(void *); }
 static SIZE_T APIENTRY a740_wsi_calc_blend(D3D10DDI_HDEVICE h, const D3D11_1_DDI_BLEND_DESC *d) { (void)h; (void)d; return sizeof(void *); }
 static VOID APIENTRY a740_wsi_create_blend_10(D3D10DDI_HDEVICE h, const D3D10_1_DDI_BLEND_DESC *d, D3D10DDI_HBLENDSTATE s, D3D10DDI_HRTBLENDSTATE rt) { (void)h; (void)d; (void)s; (void)rt; }
@@ -471,8 +580,8 @@ static void a740_fill_wsi_shell_device_funcs(D3D10DDIARG_CREATEDEVICE *pArgs) {
         pArgs->Interface == D3DWDDM2_2_DDI_INTERFACE_VERSION ||
         pArgs->Interface == D3DWDDM2_3_DDI_INTERFACE_VERSION) {
         D3DWDDM2_1DDI_DEVICEFUNCS *p21 = pArgs->pWDDM2_1DeviceFuncs;
-        p21->pfnAcquireResource = (PFND3DWDDM2_1DDI_SYNC_TOKEN)a740_wsi_sync_token;
-        p21->pfnReleaseResource = (PFND3DWDDM2_1DDI_SYNC_TOKEN)a740_wsi_sync_token;
+        p21->pfnAcquireResource = (PFND3DWDDM2_1DDI_SYNC_TOKEN)a740_wsi_acquire_resource;
+        p21->pfnReleaseResource = (PFND3DWDDM2_1DDI_SYNC_TOKEN)a740_wsi_release_resource;
     }
 }
 
@@ -1079,6 +1188,7 @@ HRESULT APIENTRY a740_create_device(
             tritonFillWDDM2_1DeviceFuncs(pArgs->pWDDM2_1DeviceFuncs);
             pArgs->pWDDM2_1DeviceFuncs->pfnDestroyDevice   = a740_destroy_device;
             pArgs->pWDDM2_1DeviceFuncs->pfnFlush           = a740_flush_wddm2_0;
+            pArgs->pWDDM2_1DeviceFuncs->pfnAcquireResource = (PFND3DWDDM2_1DDI_SYNC_TOKEN)a740_acquire_resource;
             pArgs->pWDDM2_1DeviceFuncs->pfnReleaseResource = (PFND3DWDDM2_1DDI_SYNC_TOKEN)a740_release_resource;
             break;
         case D3DWDDM2_2_DDI_INTERFACE_VERSION:
@@ -1086,6 +1196,7 @@ HRESULT APIENTRY a740_create_device(
             tritonFillWDDM2_2DeviceFuncs(pArgs->pWDDM2_2DeviceFuncs);
             pArgs->pWDDM2_2DeviceFuncs->pfnDestroyDevice   = a740_destroy_device;
             pArgs->pWDDM2_2DeviceFuncs->pfnFlush           = a740_flush_wddm2_0;
+            pArgs->pWDDM2_2DeviceFuncs->pfnAcquireResource = (PFND3DWDDM2_1DDI_SYNC_TOKEN)a740_acquire_resource;
             pArgs->pWDDM2_2DeviceFuncs->pfnReleaseResource = (PFND3DWDDM2_1DDI_SYNC_TOKEN)a740_release_resource;
             break;
         default:

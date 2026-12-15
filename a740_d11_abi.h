@@ -728,6 +728,55 @@ static inline bool a740_d11_wsi_shell_pop_bo(
     return true;
 }
 
+/* =========================================================================
+ * WDDM 2.1 Sync-Token Dispatch Policy (AcquireResource / ReleaseResource)
+ *
+ * WDDM 2.1+ D3D11 UMDs must forward the runtime's hSyncToken back through
+ * D3DDDI_DEVICECALLBACKS::pfnAcquireResourceCb / pfnReleaseResourceCb.
+ * Dropping hSyncToken causes IDXGIKeyedMutex::ReleaseSync() to fail with
+ * E_INVALIDARG (0x80070057) and breaks cross-device shared texture handoff.
+ *
+ * Following D3D11On12/D3D9On12, try BroadcastContextCount = 0 first (no extra
+ * kernel context needed for non-presenting devices). If the runtime rejects
+ * 0 broadcast contexts with E_INVALIDARG, lazily fall back to a 1-context
+ * broadcast (device KM context) and latch *needs_ctx so subsequent calls skip
+ * the failing 0-context attempt.
+ * ========================================================================= */
+#define A740_HR_OK          ((int32_t)0x00000000u)
+#define A740_HR_INVALIDARG  ((int32_t)0x80070057u)
+
+typedef int32_t (*a740_sync_token_submit_fn)(
+    void *ctx, void *sync_token, void *broadcast_ctx);
+typedef void *(*a740_sync_token_ensure_ctx_fn)(void *ctx);
+
+static inline int32_t a740_d11_dispatch_sync_token(
+    void *ctx,
+    void *sync_token,
+    int32_t *needs_ctx,
+    a740_sync_token_submit_fn submit_fn,
+    a740_sync_token_ensure_ctx_fn ensure_ctx_fn)
+{
+    if (!sync_token || !submit_fn)
+        return A740_HR_OK;
+
+    if (needs_ctx && *needs_ctx != 0) {
+        void *km_ctx = ensure_ctx_fn ? ensure_ctx_fn(ctx) : NULL;
+        return submit_fn(ctx, sync_token, km_ctx);
+    }
+
+    int32_t hr = submit_fn(ctx, sync_token, NULL);
+    if (hr == A740_HR_INVALIDARG && ensure_ctx_fn) {
+        void *km_ctx = ensure_ctx_fn(ctx);
+        if (km_ctx) {
+            int32_t retry_hr = submit_fn(ctx, sync_token, km_ctx);
+            if (retry_hr >= 0 && needs_ctx)
+                *needs_ctx = 1;
+            return retry_hr;
+        }
+    }
+    return hr;
+}
+
 #ifdef __cplusplus
 }
 #endif
