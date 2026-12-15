@@ -333,8 +333,6 @@ DEFINE_TRITON_STUB_VOID(DsSetShaderWithIfaces)
 DEFINE_TRITON_STUB_VOID(CsSetShaderWithIfaces)
 DEFINE_TRITON_STUB_VOID(RelocateDeviceFuncs)
 DEFINE_TRITON_STUB_VOID(SetTextFilterSize)
-DEFINE_TRITON_STUB_VOID(ResourceConvert)
-DEFINE_TRITON_STUB_VOID(ResourceConvertRegion)
 
 /* GCC's -Wcast-function-type is unhelpful for stub-table population. */
 #pragma GCC diagnostic push
@@ -465,9 +463,9 @@ TRITON_LAYER_EXPORT void tritonFillD3D11DeviceFuncs(D3D11DDI_DEVICEFUNCS *p)
     p->pfnDestroyDevice                             = NULL; /* Filled later */
     p->pfnSetTextFilterSize                         = (PFND3D10DDI_SETTEXTFILTERSIZE) tritonSetTextFilterSize;
 
-    /* 10.1 entries */
-    p->pfnResourceConvert                           = (PFND3D10DDI_RESOURCECOPY) tritonResourceConvert;
-    p->pfnResourceConvertRegion                     = (PFND3D10DDI_RESOURCECOPYREGION) tritonResourceConvertRegion;
+    /* DXVK's copy methods also reinterpret bits between compatible formats. */
+    p->pfnResourceConvert                           = tritonResourceCopy;
+    p->pfnResourceConvertRegion                     = tritonResourceCopyRegion;
 
     /* 11.0 entries */
     p->pfnDrawIndexedInstancedIndirect              = tritonDrawIndexedInstancedIndirect;
@@ -536,6 +534,7 @@ TRITON_LAYER_EXPORT void tritonFillD3D11_1DeviceFuncs(D3D11_1DDI_DEVICEFUNCS *p)
     p->pfnDsSetConstantBuffers                      = tritonCs_DS_Set11_1;
     p->pfnCsSetConstantBuffers                      = tritonCs_CS_Set11_1;
     p->pfnResourceCopyRegion                        = tritonResourceCopyRegion_11_1;
+    p->pfnResourceConvertRegion                     = tritonResourceCopyRegion_11_1;
     p->pfnResourceUpdateSubresourceUP               = tritonResourceUpdateSubresourceUP_11_1;
     p->pfnFlush                                     = tritonFlush11_1;
     p->pfnCalcPrivateBlendStateSize                 = tritonCalcPrivateBlendStateSize;

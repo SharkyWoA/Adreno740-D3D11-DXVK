@@ -436,7 +436,9 @@ static void a740_fill_wsi_shell_device_funcs(D3D10DDIARG_CREATEDEVICE *pArgs) {
     p->pfnClearRenderTargetView            = a740_wsi_clear_rtv;
     p->pfnClearDepthStencilView            = a740_wsi_clear_dsv;
     p->pfnResourceCopy                     = a740_wsi_res_copy;
+    p->pfnResourceConvert                  = a740_wsi_res_copy;
     p->pfnResourceCopyRegion               = a740_wsi_res_copy_region;
+    p->pfnResourceConvertRegion            = a740_wsi_res_copy_region;
 
     if (pArgs->Interface != D3D11_0_DDI_INTERFACE_VERSION) {
         D3D11_1DDI_DEVICEFUNCS *p11_1 = pArgs->p11_1DeviceFuncs;
@@ -455,6 +457,7 @@ static void a740_fill_wsi_shell_device_funcs(D3D10DDIARG_CREATEDEVICE *pArgs) {
         p11_1->pfnCheckDirectFlipSupport     = a740_check_direct_flip_support;
         p11_1->pfnClearView                  = a740_wsi_clear_view;
         p11_1->pfnResourceCopyRegion         = a740_wsi_res_copy_region_11_1;
+        p11_1->pfnResourceConvertRegion      = a740_wsi_res_copy_region_11_1;
     }
     if (pArgs->Interface == D3DWDDM2_0_DDI_INTERFACE_VERSION ||
         pArgs->Interface == D3DWDDM2_1_DDI_INTERFACE_VERSION ||
@@ -1105,11 +1108,15 @@ HRESULT APIENTRY a740_create_device(
     pArgs->p11DeviceFuncs->pfnClearRenderTargetView         = a740_clear_render_target_view;
     pArgs->p11DeviceFuncs->pfnPsSetShaderResources          = a740_ps_set_shader_resources;
     pArgs->p11DeviceFuncs->pfnCsSetShaderResources          = a740_cs_set_shader_resources;
+    /* Cross-format copies need the same Iris flush and scanout wait as regular copies. */
     pArgs->p11DeviceFuncs->pfnResourceCopy                  = a740_resource_copy;
+    pArgs->p11DeviceFuncs->pfnResourceConvert               = a740_resource_copy;
     if (pArgs->Interface == D3D11_0_DDI_INTERFACE_VERSION) {
         pArgs->p11DeviceFuncs->pfnResourceCopyRegion        = a740_resource_copy_region;
+        pArgs->p11DeviceFuncs->pfnResourceConvertRegion     = a740_resource_copy_region;
     } else {
         pArgs->p11_1DeviceFuncs->pfnResourceCopyRegion      = a740_resource_copy_region_11_1;
+        pArgs->p11_1DeviceFuncs->pfnResourceConvertRegion   = a740_resource_copy_region_11_1;
         pArgs->p11_1DeviceFuncs->pfnClearView               = a740_clear_view;
         pArgs->p11_1DeviceFuncs->pfnCheckDirectFlipSupport  = a740_check_direct_flip_support;
     }
