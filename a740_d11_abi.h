@@ -329,19 +329,46 @@ static inline bool a740_d11_should_use_linear_shared_ex(
     return true;
 }
 
-static inline bool a740_d11_is_ubwc_scanout_eligible(
+#define A740_DXGI_DDI_PRIMARY_NONPREROTATED 0x2u
+
+static inline bool a740_d11_ubwc_info_eligible_for_target(
+    uint32_t ready, uint32_t scanout_eligible, uint32_t ubwc_locked_out,
+    uint32_t target_mask_field, uint32_t vidpn)
+{
+    if (ready == 0u || ubwc_locked_out != 0u || scanout_eligible == 0u)
+        return false;
+    if ((target_mask_field & 0x100u) != 0u) {
+        if (vidpn > 1u)
+            return false;
+        return (target_mask_field & (1u << vidpn)) != 0u;
+    }
+    return true;
+}
+
+static inline bool a740_d11_is_ubwc_scanout_eligible_ex(
     uint32_t width, uint32_t height,
     uint32_t mip_levels, uint32_t array_size, uint32_t sample_count,
     uint32_t dxgi_fmt, uint32_t d3d11_bind_flags, uint32_t cpu_access_flags,
-    uint32_t vidpn, uint32_t rotation)
+    uint32_t vidpn, uint32_t rotation, uint32_t primary_flags)
 {
     if (width < 16u || height == 0u || mip_levels != 1u || array_size != 1u || sample_count != 1u)
         return false;
-    /* Disallow UAV / CPU-accessible / unsupported VidPn / non-identity rotated primaries */
+    /* Disallow UAV / CPU-accessible / unsupported VidPn */
     if ((d3d11_bind_flags & A740_D3D11_BIND_UNORDERED_ACCESS) != 0u)
         return false;
-    if (cpu_access_flags != 0u || vidpn > 1u || rotation > 1u)
+    if (cpu_access_flags != 0u || vidpn > 1u)
         return false;
+    if (rotation > 1u) {
+        /* Allow UBWC on genuine pre-rotated internal-panel compositor primaries
+         * (D3DKMDT_VPPR_ROTATE90/180/270 stored in physical landscape orientation).
+         * Reject NONPREROTATED, external DP targets, and raw portrait buffers. */
+        if (rotation > 4u || vidpn != 0u)
+            return false;
+        if ((primary_flags & A740_DXGI_DDI_PRIMARY_NONPREROTATED) != 0u)
+            return false;
+        if (width <= height)
+            return false;
+    }
     switch (dxgi_fmt) {
         case A740_DXGI_FORMAT_B8G8R8A8_UNORM:
         case A740_DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
@@ -356,6 +383,33 @@ static inline bool a740_d11_is_ubwc_scanout_eligible(
     }
 }
 
+static inline bool a740_d11_is_ubwc_scanout_eligible(
+    uint32_t width, uint32_t height,
+    uint32_t mip_levels, uint32_t array_size, uint32_t sample_count,
+    uint32_t dxgi_fmt, uint32_t d3d11_bind_flags, uint32_t cpu_access_flags,
+    uint32_t vidpn, uint32_t rotation)
+{
+    /* Conservative default when primary flags are unavailable: reject rotated primaries. */
+    return a740_d11_is_ubwc_scanout_eligible_ex(
+        width, height, mip_levels, array_size, sample_count,
+        dxgi_fmt, d3d11_bind_flags, cpu_access_flags,
+        vidpn, rotation, A740_DXGI_DDI_PRIMARY_NONPREROTATED);
+}
+
+static inline bool a740_d11_should_try_ubwc_scanout_ex(
+    bool is_primary,
+    uint32_t width, uint32_t height,
+    uint32_t mip_levels, uint32_t array_size, uint32_t sample_count,
+    uint32_t dxgi_fmt, uint32_t d3d11_bind_flags, uint32_t cpu_access_flags,
+    uint32_t vidpn, uint32_t rotation, uint32_t primary_flags)
+{
+    return is_primary &&
+           a740_d11_is_ubwc_scanout_eligible_ex(
+               width, height, mip_levels, array_size, sample_count,
+               dxgi_fmt, d3d11_bind_flags, cpu_access_flags,
+               vidpn, rotation, primary_flags);
+}
+
 static inline bool a740_d11_should_try_ubwc_scanout(
     bool is_primary,
     uint32_t width, uint32_t height,
@@ -363,10 +417,10 @@ static inline bool a740_d11_should_try_ubwc_scanout(
     uint32_t dxgi_fmt, uint32_t d3d11_bind_flags, uint32_t cpu_access_flags,
     uint32_t vidpn, uint32_t rotation)
 {
-    return is_primary &&
-           a740_d11_is_ubwc_scanout_eligible(
-               width, height, mip_levels, array_size, sample_count,
-               dxgi_fmt, d3d11_bind_flags, cpu_access_flags, vidpn, rotation);
+    return a740_d11_should_try_ubwc_scanout_ex(
+        is_primary, width, height, mip_levels, array_size, sample_count,
+        dxgi_fmt, d3d11_bind_flags, cpu_access_flags,
+        vidpn, rotation, A740_DXGI_DDI_PRIMARY_NONPREROTATED);
 }
 
 static inline bool a740_d11_should_use_linear_shared(

@@ -583,7 +583,7 @@ static void a740_send_scanout_hint(A740D11Device *device, uint32_t enable) {
     (void)device->base.KTCallbacks.pfnEscapeCb(device->base.pAdapter->hRTAdapter.handle, &cb);
 }
 
-static bool a740_query_dpu_ubwc_ready(A740D11Device *device) {
+static bool a740_query_dpu_ubwc_ready(A740D11Device *device, uint32_t vidpn) {
     const char *env = getenv("ADRENO_DPU_UBWC");
     if (env != NULL && env[0] == '0' && env[1] == '\0')
         return false;
@@ -621,7 +621,8 @@ static bool a740_query_dpu_ubwc_ready(A740D11Device *device) {
     if (esc.ret != 0)
         return false;
     memcpy(&info, esc.data, sizeof(info));
-    return info.ready != 0u && info.scanout_eligible != 0u && info.ubwc_locked_out == 0u;
+    return a740_d11_ubwc_info_eligible_for_target(
+        info.ready, info.scanout_eligible, info.ubwc_locked_out, info.reserved[0], vidpn);
 }
 
 static bool a740_query_bo_ubwc_meta(
@@ -808,15 +809,17 @@ VOID APIENTRY a740_create_resource(
          * such as Unity force-d3d11-bitblt-model) are consumed via KMD linear CPU Blt
          * (srcFlags=0x14 -> silently dropped by eng.c), and check_mpo_support rejects
          * is_optimal_shared anyway. */
-        bool try_ubwc_scanout = a740_d11_should_try_ubwc_scanout(
+        uint32_t primary_vidpn = is_primary ? pArgs->pPrimaryDesc->VidPnSourceId : 0u;
+        bool try_ubwc_scanout = a740_d11_should_try_ubwc_scanout_ex(
                 is_primary,
                 resource->base.Width, resource->base.Height,
                 resource->base.MipLevels, resource->base.ArraySize,
                 resource->base.SampleDesc.Count, (uint32_t)resource->base.Format,
                 bind, cpu_access,
-                is_primary ? pArgs->pPrimaryDesc->VidPnSourceId : 0u,
-                is_primary ? (uint32_t)pArgs->pPrimaryDesc->ModeDesc.Rotation : 1u) &&
-            a740_query_dpu_ubwc_ready(device);
+                primary_vidpn,
+                is_primary ? (uint32_t)pArgs->pPrimaryDesc->ModeDesc.Rotation : 1u,
+                is_primary ? (uint32_t)pArgs->pPrimaryDesc->Flags : 0u) &&
+            a740_query_dpu_ubwc_ready(device, primary_vidpn);
         if (try_ubwc_scanout)
             use_linear = false;
 

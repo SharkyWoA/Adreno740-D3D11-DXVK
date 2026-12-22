@@ -899,7 +899,21 @@ static void test_wsi_zero_copy_shell_contract(void) {
     CHECK(!a740_d11_is_ubwc_scanout_eligible(3048u, 2032u, 1u, 1u, 1u, A740_DXGI_FORMAT_B8G8R8A8_UNORM, 0x80u, 0u, 0u, 1u));      /* UAV rejected */
     CHECK(!a740_d11_is_ubwc_scanout_eligible(3048u, 2032u, 1u, 1u, 1u, A740_DXGI_FORMAT_B8G8R8A8_UNORM, 0x20u, 0u, 2u, 1u));      /* vidpn>=2 rejected */
     CHECK(!a740_d11_is_ubwc_scanout_eligible(3048u, 2032u, 1u, 1u, 1u, A740_DXGI_FORMAT_R16G16B16A16_FLOAT, 0x20u, 0u, 0u, 1u));  /* FP16 rejected on DPU9 UBWC */
-    CHECK(!a740_d11_is_ubwc_scanout_eligible(3048u, 2032u, 1u, 1u, 1u, A740_DXGI_FORMAT_B8G8R8A8_UNORM, 0x20u, 0u, 0u, 2u));      /* Rotated rejected */
+    CHECK(!a740_d11_is_ubwc_scanout_eligible(3048u, 2032u, 1u, 1u, 1u, A740_DXGI_FORMAT_B8G8R8A8_UNORM, 0x20u, 0u, 0u, 2u));      /* Legacy helper without primary flags rejects rotated */
+    /* Pre-rotated internal-panel primaries (Flags without DXGI_DDI_PRIMARY_NONPREROTATED) keep UBWC across 90/180/270 */
+    CHECK(a740_d11_is_ubwc_scanout_eligible_ex(3048u, 2032u, 1u, 1u, 1u, A740_DXGI_FORMAT_B8G8R8A8_UNORM, 0x20u, 0u, 0u, 2u, 0u));
+    CHECK(a740_d11_is_ubwc_scanout_eligible_ex(3048u, 2032u, 1u, 1u, 1u, A740_DXGI_FORMAT_B8G8R8A8_UNORM, 0x20u, 0u, 0u, 3u, 0u));
+    CHECK(a740_d11_is_ubwc_scanout_eligible_ex(3048u, 2032u, 1u, 1u, 1u, A740_DXGI_FORMAT_B8G8R8A8_UNORM, 0x20u, 0u, 0u, 4u, 0u));
+    CHECK(!a740_d11_is_ubwc_scanout_eligible_ex(3048u, 2032u, 1u, 1u, 1u, A740_DXGI_FORMAT_B8G8R8A8_UNORM, 0x20u, 0u, 0u, 2u, A740_DXGI_DDI_PRIMARY_NONPREROTATED));
+    CHECK(!a740_d11_is_ubwc_scanout_eligible_ex(2032u, 3048u, 1u, 1u, 1u, A740_DXGI_FORMAT_B8G8R8A8_UNORM, 0x20u, 0u, 0u, 2u, 0u)); /* Raw portrait rejected */
+    CHECK(!a740_d11_is_ubwc_scanout_eligible_ex(3048u, 2032u, 1u, 1u, 1u, A740_DXGI_FORMAT_B8G8R8A8_UNORM, 0x20u, 0u, 1u, 2u, 0u)); /* External DP rotated rejected */
+    CHECK(!a740_d11_is_ubwc_scanout_eligible_ex(3048u, 2032u, 1u, 1u, 1u, A740_DXGI_FORMAT_B8G8R8A8_UNORM, 0x80u, 0u, 0u, 2u, 0u)); /* UAV rotated rejected */
+    CHECK(a740_d11_is_ubwc_scanout_eligible_ex(3840u, 2160u, 1u, 1u, 1u, A740_DXGI_FORMAT_B8G8R8A8_UNORM, 0x20u, 0u, 1u, 1u, 0u)); /* DP identity accepted */
+    CHECK(a740_d11_ubwc_info_eligible_for_target(1u, 1u, 0u, 0u, 0u));        /* Legacy KMD (reserved[0]==0) */
+    CHECK(a740_d11_ubwc_info_eligible_for_target(1u, 1u, 0u, 0x102u, 1u));    /* Per-target DP eligible */
+    CHECK(!a740_d11_ubwc_info_eligible_for_target(1u, 1u, 0u, 0x102u, 0u));   /* DP must not mask internal panel */
+    CHECK(a740_d11_ubwc_info_eligible_for_target(1u, 1u, 0u, 0x103u, 0u));    /* Both targets eligible */
+    CHECK(!a740_d11_ubwc_info_eligible_for_target(1u, 1u, 1u, 0x103u, 0u));   /* Lockout rejects */
     CHECK(!a740_d11_is_ubwc_scanout_eligible(3048u, 2032u, 1u, 1u, 1u, A740_DXGI_FORMAT_NV12, 0x20u, 0u, 0u, 1u));                /* NV12 rejected */
     CHECK(!a740_d11_is_ubwc_scanout_eligible(15u, 64u, 1u, 1u, 1u, A740_DXGI_FORMAT_B8G8R8A8_UNORM, 0x20u, 0u, 0u, 1u));          /* <16 width rejected */
     g_tests_run++;
@@ -1069,6 +1083,8 @@ static void test_dwm_ubwc_metadata(void) {
      * must stay linear so KMD eng.c CPU Blt does not silently skip srcFlags=0x14 frames. */
     CHECK(!a740_d11_should_try_ubwc_scanout(false, 1920u, 1080u, 1u, 1u, 1u, fmt, 0x20u, 0u, 0u, 1u));
     CHECK(a740_d11_should_try_ubwc_scanout(true, 3048u, 2032u, 1u, 1u, 1u, fmt, 0x28u, 0u, 0u, 1u));
+    CHECK(a740_d11_should_try_ubwc_scanout_ex(true, 3048u, 2032u, 1u, 1u, 1u, fmt, 0x28u, 0u, 0u, 2u, 0u));
+    CHECK(!a740_d11_should_try_ubwc_scanout_ex(false, 3048u, 2032u, 1u, 1u, 1u, fmt, 0x28u, 0u, 0u, 2u, 0u));
     CHECK(a740_d11_should_use_linear_shared_ex(1u, 1u, 1u, fmt, true, 0u));
     struct topazgpu_alloc bb;
     CHECK(a740_d11_pack_alloc(&bb, 1920u, 1080u, 7680u, fmt, 42u, 0u, 1920u * 1080u * 4u,
